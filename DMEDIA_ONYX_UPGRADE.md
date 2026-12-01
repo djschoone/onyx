@@ -198,7 +198,9 @@ cd ~/danswer/deployment/docker_compose
 
 # Fixed tag recommended (avoid bare `latest` for the osTicket fork)
 sed -i 's/^IMAGE_TAG=.*/IMAGE_TAG=dmedia-osticket-vX.Y.Z/' .env
-grep '^IMAGE_TAG=\|^AUTH_TYPE=\|^OPENSEARCH_ADMIN_PASSWORD=' .env
+# Footer reads ONYX_VERSION, not IMAGE_TAG. Add the line when it is missing.
+grep -q '^ONYX_VERSION=' .env && sed -i 's/^ONYX_VERSION=.*/ONYX_VERSION=vX.Y.Z-dmedia-osticket/' .env || echo 'ONYX_VERSION=vX.Y.Z-dmedia-osticket' >> .env
+grep '^IMAGE_TAG=\|^ONYX_VERSION=\|^AUTH_TYPE=\|^OPENSEARCH_ADMIN_PASSWORD=' .env
 
 docker compose -p danswer-stack \
   -f docker-compose.yml \
@@ -286,7 +288,7 @@ git fetch myfork
 git checkout "dmedia-osticket-upgrade-${NEW#v}"
 git reset --hard "myfork/dmedia-osticket-upgrade-${NEW#v}"
 cd deployment/docker_compose
-# set IMAGE_TAG=dmedia-osticket-X.Y.Z in .env
+# set IMAGE_TAG=dmedia-osticket-X.Y.Z and ONYX_VERSION=vX.Y.Z-dmedia-osticket in .env
 docker compose -p danswer-stack \
   -f docker-compose.yml \
   -f docker-compose.dmedia-gpu.yml \

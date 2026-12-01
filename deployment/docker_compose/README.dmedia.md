@@ -43,12 +43,13 @@ docker compose -p danswer-stack \
 ## Required `.env` checks before v4.3 up
 
 ```bash
-grep -E '^(IMAGE_TAG|AUTH_TYPE|COMPOSE_PROFILES|FILE_STORE_BACKEND|OPENSEARCH_ADMIN_PASSWORD|WEB_DOMAIN|S3_ENDPOINT_URL|S3_LEGACY_ENDPOINT_URL|MCP_SERVER_ENABLED)=' .env
+grep -E '^(IMAGE_TAG|ONYX_VERSION|AUTH_TYPE|COMPOSE_PROFILES|FILE_STORE_BACKEND|OPENSEARCH_ADMIN_PASSWORD|WEB_DOMAIN|S3_ENDPOINT_URL|S3_LEGACY_ENDPOINT_URL|MCP_SERVER_ENABLED)=' .env
 ```
 
 Expect at least:
 
 - `IMAGE_TAG=dmedia-osticket-v5.1.4` (or the fixed tag for the branch you deploy)
+- `ONYX_VERSION=v5.1.4-dmedia-osticket` (this is the footer text; `IMAGE_TAG` only names the image)
 - `COMPOSE_PROFILES=s3-filestore` (MinIO and `object-store` are profile-gated)
 - `FILE_STORE_BACKEND=s3`
 - From v5: `S3_ENDPOINT_URL=http://object-store:8333` and `S3_LEGACY_ENDPOINT_URL=http://minio:9000`
