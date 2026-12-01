@@ -34,14 +34,12 @@ Keep these when resolving conflicts:
 
 - `web/public/OsTicket.svg`
 - `web/src/components/icons/icons.tsx` — `OsTicketIcon`
-- `web/src/lib/types.ts` — `ValidSources.OsTicket`
-- `web/src/lib/sources.ts` — `osticket` metadata
-- `web/src/lib/connectors/constants.ts` — `sources.osticket.description`
-- `web/src/i18n/messages/*.json` — catalog line for that key
+- `web/src/lib/connectors/types/source.ts` — `ValidSources.OsTicket`
+- `web/src/lib/connectors/constants.ts` — `sources.osticket.description` and `SOURCE_METADATA_MAP.osticket`
+- `web/src/i18n/messages/*.json` — `sources.osticket.description` and `connectors.osticket`
 - `web/src/lib/connectors/connectors.tsx` — config form
 - `web/src/lib/connectors/types/connectorConfig.ts` — `OsTicketConfig`
-- `web/src/lib/connectors/credentials.ts` — `osticket_api_key` template
-- `web/src/lib/connectors/types/credentialJson.ts` — `OsTicketCredentialJson`
+- `web/src/lib/credentials/constants.ts` — `osticket_api_key` spec
 
 For all **other** conflict files: prefer upstream (`--theirs` during the merge).
 
@@ -117,11 +115,11 @@ git merge "$NEW"
    rg -n 'OSTICKET|OsTicket|osticket' \
      backend/onyx/configs/constants.py \
      backend/onyx/connectors/registry.py \
-     web/src/lib/types.ts \
-     web/src/lib/sources.ts \
+     web/src/lib/connectors/types/source.ts \
+     web/src/lib/connectors/constants.ts \
      web/src/components/icons/icons.tsx \
      web/src/lib/connectors/connectors.tsx \
-     web/src/lib/connectors/credentials.ts
+     web/src/lib/credentials/constants.ts
    ls backend/onyx/connectors/osticket/ web/public/OsTicket.svg
    ```
 
@@ -226,7 +224,16 @@ docker compose -p danswer-stack \
 Also verify before `up`:
 
 - `AUTH_TYPE` in `.env` (old full dmedia compose defaulted to `disabled`; upstream defaults to `basic`)
-- `COMPOSE_PROFILES=s3-filestore` and `FILE_STORE_BACKEND=s3` (MinIO is profile-gated in v4.3)
+- `COMPOSE_PROFILES=s3-filestore` and `FILE_STORE_BACKEND=s3` (MinIO and, from v5, `object-store` are profile-gated)
+- From v5, before `up`, point the app at SeaweedFS and keep MinIO as the fallback:
+
+  ```text
+  S3_ENDPOINT_URL=http://object-store:8333
+  S3_LEGACY_ENDPOINT_URL=http://minio:9000
+  MCP_SERVER_ENABLED=false
+  ```
+
+  Leave `MINIO_REPLICAS` unset. Watch `object-store-copy` until it logs `Legacy MinIO copy complete`. MinIO stays until then.
 - `OPENSEARCH_ADMIN_PASSWORD` set to a strong value
 - Nginx: prod used host port **3000** + `app.conf.template.dev` — overrides keep port 3000; template is now upstream `app.conf.template`
 - Redis: overrides keep **persistent** Redis + LRU (upstream v4.3 is ephemeral tmpfs by default)
@@ -254,6 +261,7 @@ If you deploy prebuilt Hub tags instead of building from git, bump `IMAGE_TAG` a
 | v3.3.0 | `dmedia-osticket-upgrade-v3.3.0` | First recorded merge of osTicket onto v3.3 |
 | v4.3.9 | `dmedia-osticket-upgrade-v4.3.9` | Large jump v3.3 → v4.3; Vespa→OpenSearch; dmedia compose becomes thin overrides |
 | v4.9.6 | `dmedia-osticket-upgrade-v4.9.6` | Jump from v4.3.9. Keep `AUTH_TYPE` in `.env` through the first start so Google OAuth migrates into Admin → SSO. Do not jump to v5 in this step (MinIO → SeaweedFS). |
+| v5.1.4 | `dmedia-osticket-upgrade-v5.1.4` | Jump from v4.9.6. SeaweedFS `object-store` runs beside MinIO. Set the two S3 endpoint lines before `up`. Set `MCP_SERVER_ENABLED=false`. Bundled OpenSearch moves from 3.6 to 3.10.1 on the existing volume. |
 
 Add a row here after each successful production upgrade.
 

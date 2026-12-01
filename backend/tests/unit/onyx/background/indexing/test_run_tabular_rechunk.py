@@ -139,8 +139,7 @@ def _run_against(index_names: list[str], pages_before_the_end: int) -> Any:
         patch(f"{module}._rechunk_batch", batch),
         patch(f"{module}.get_session_with_current_tenant"),
         patch(f"{module}.DefaultIndexingEmbedder"),
-        patch(f"{module}.get_default_document_index"),
-        patch(f"{module}.get_all_document_indices"),
+        patch(f"{module}.build_opensearch_document_index"),
     ):
         result = run_tabular_rechunk(
             tenant_id="t", after_doc_id=None, on_batch=lambda: None

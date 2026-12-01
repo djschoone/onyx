@@ -47,11 +47,11 @@ from onyx.db.document import (
 from onyx.db.engine.sql_engine import get_session_with_current_tenant
 from onyx.db.models import Document as DbDocument
 from onyx.db.search_settings import get_current_search_settings
-from onyx.document_index.factory import (
-    get_all_document_indices,
-    get_default_document_index,
+from onyx.document_index.factory import build_opensearch_document_index
+from onyx.document_index.interfaces import DocumentSectionRequest
+from onyx.document_index.opensearch.opensearch_document_index import (
+    OpenSearchDocumentIndex,
 )
-from onyx.document_index.interfaces_new import DocumentIndex, DocumentSectionRequest
 from onyx.file_processing.file_types import SPREADSHEET_MIME_TYPES, OnyxMimeTypes
 from onyx.file_store.file_store import get_default_file_store
 from onyx.file_store.staging import (
@@ -59,7 +59,6 @@ from onyx.file_store.staging import (
     build_tracking_raw_file_callback,
     delete_files_best_effort,
 )
-from onyx.httpx.httpx_pool import HttpxPool
 from onyx.indexing.adapters.document_indexing_adapter import (
     DocumentIndexingBatchAdapter,
 )
@@ -147,7 +146,7 @@ def _rebuild_document(
 
 
 def _chunk_heads(
-    document_index: DocumentIndex, document_ids: list[str]
+    document_index: OpenSearchDocumentIndex, document_ids: list[str]
 ) -> dict[str, InferenceChunk]:
     """Chunk 0 of each document, which carries the title and the metadata tags
     Postgres does not keep. A hidden document returns nothing, so the rebuild
@@ -245,10 +244,10 @@ def _rechunk_batch(
     credential_id: int,
     tenant_id: str,
     embedder: IndexingEmbedder,
-    document_index: DocumentIndex,
-    document_indices: list[DocumentIndex],
+    document_index: OpenSearchDocumentIndex,
     batch_num: int,
     index_name: str,
+    search_settings_id: int,
 ) -> tuple[int, list[str]]:
     """Re-chunks one cc-pair's worth of documents. Returns (indexed, failed)."""
     heads = _chunk_heads(document_index, [target.document.id for target in targets])
@@ -291,7 +290,7 @@ def _rechunk_batch(
         )
         result = run_indexing_pipeline(
             embedder=embedder,
-            document_indices=document_indices,
+            document_index=document_index,
             # Both change gates must be off: a tabular document's content_hash
             # never moves, because content_hash() ignores TabularSections.
             ignore_time_skip=True,
@@ -309,6 +308,7 @@ def _rechunk_batch(
                 targets=targets,
                 index_name=index_name,
             ),
+            written_search_settings_id=search_settings_id,
         )
     finally:
         delete_files_best_effort(
@@ -350,11 +350,9 @@ def run_tabular_rechunk(
         embedder = DefaultIndexingEmbedder.from_db_search_settings(
             search_settings=search_settings, callback=None
         )
-        document_index = get_default_document_index(search_settings, None, db_session)
-        document_indices = get_all_document_indices(
-            search_settings, None, httpx_client=HttpxPool.get("vespa")
-        )
+        document_index = build_opensearch_document_index(search_settings)
         index_name = search_settings.index_name  # read while attached
+        search_settings_id = search_settings.id
 
     while time.monotonic() - start < time_budget_s:
         with get_session_with_current_tenant() as db_session:
@@ -387,9 +385,9 @@ def run_tabular_rechunk(
                     tenant_id=tenant_id,
                     embedder=embedder,
                     document_index=document_index,
-                    document_indices=document_indices,
                     batch_num=batch_num,
                     index_name=index_name,
+                    search_settings_id=search_settings_id,
                 )
                 indexed += batch_indexed
                 failed.extend(batch_failed)

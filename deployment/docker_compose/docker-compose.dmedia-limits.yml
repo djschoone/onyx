@@ -4,7 +4,7 @@
 # - CPU/memory/pids limits
 # - External named volumes under project danswer-stack_*
 # - Persistent Redis (upstream v4.3 defaults to ephemeral tmpfs)
-# - No published ports for postgres/redis/minio
+# - No published ports for postgres/redis/minio/object-store
 # - Nginx only on host port 3000 (not 80)
 #
 # Usage:
@@ -70,6 +70,13 @@ services:
     pids_limit: 128
     ports: !override []
 
+  # v5 file store. MinIO stays until object-store-copy finishes.
+  object-store:
+    cpus: "1.0"
+    mem_limit: 2g
+    pids_limit: 128
+    ports: !override []
+
   nginx:
     cpus: "0.5"
     mem_limit: 256m
@@ -90,6 +97,8 @@ volumes:
   minio_data:
     external: true
     name: danswer-stack_minio_data
+  object_store_data:
+    name: danswer-stack_object_store_data
   redis_data:
     external: true
     name: danswer-stack_redis_data

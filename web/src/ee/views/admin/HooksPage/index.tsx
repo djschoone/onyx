@@ -1,5 +1,6 @@
 "use client";
 
+import { IconLoader } from "@opal/loaders";
 import { useAdminRouteTitle } from "@/lib/adminNavLabels";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useLocale, useTranslations } from "next-intl";
@@ -7,8 +8,8 @@ import { useRouter } from "next/navigation";
 import { SettingsLayouts, toast } from "@opal/layouts";
 import { ADMIN_ROUTES } from "@/lib/admin-routes";
 import { useSettings } from "@/lib/settings/hooks";
-import { useTierAtLeast } from "@/hooks/useTierAtLeast";
-import { Tier } from "@/lib/settings/types";
+import { useTierAtLeast } from "@/lib/tiers/hooks";
+import { Tier } from "@/lib/tiers/types";
 import { useHookSpecs } from "@/ee/hooks/useHookSpecs";
 import { useHooks } from "@/ee/hooks/useHooks";
 import useFilter from "@/hooks/useFilter";
@@ -22,14 +23,13 @@ import {
   SvgArrowExchange,
   SvgArrowRightDot,
   SvgBubbleText,
-  SvgFileBroadcast,
+  SvgFiles,
   SvgShareWebhook,
   SvgPlug,
   SvgRefreshCw,
   SvgSettings,
   SvgTrash,
   SvgUnplug,
-  SvgSimpleLoader,
 } from "@opal/icons";
 import type { IconFunctionComponent } from "@opal/types";
 import { SvgNoResult, SvgEmpty } from "@opal/illustrations";
@@ -56,7 +56,7 @@ import { noProp } from "@/lib/utils";
 const route = ADMIN_ROUTES.HOOKS;
 
 const HOOK_POINT_ICONS: Record<string, IconFunctionComponent> = {
-  document_ingestion: SvgFileBroadcast,
+  document_ingestion: SvgFiles,
   document_push: SvgArrowRightDot,
   query_processing: SvgBubbleText,
 };
@@ -541,7 +541,7 @@ export default function HooksPage() {
   }, [settings.isLoading, enterpriseTier, settings.hooks_enabled, router, t]);
 
   if (settings.isLoading || !enterpriseTier || !settings.hooks_enabled) {
-    return <SvgSimpleLoader />;
+    return <IconLoader />;
   }
 
   const isLoading = specsLoading || hooksLoading;
@@ -598,7 +598,7 @@ export default function HooksPage() {
         />
       )}
 
-      <SettingsLayouts.Root>
+      <SettingsLayouts.Root loading={isLoading}>
         <SettingsLayouts.Header
           icon={route.icon}
           title={adminRouteTitle(route)}
@@ -606,9 +606,7 @@ export default function HooksPage() {
           divider
         />
         <SettingsLayouts.Body>
-          {isLoading ? (
-            <SvgSimpleLoader />
-          ) : specsError || hooksError ? (
+          {specsError || hooksError ? (
             <Text font="secondary-body" color="text-03">
               {specsError
                 ? t("page.loadSpecsFailed.message")

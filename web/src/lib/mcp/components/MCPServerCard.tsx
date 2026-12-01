@@ -1,13 +1,14 @@
 "use client";
 
+import { IconLoader } from "@opal/loaders";
 import { useState } from "react";
 import { useTranslations } from "next-intl";
 import { useFormikContext } from "formik";
 import { Button, Card, InputTypeIn, ShadowDiv } from "@opal/components";
 import { Disabled } from "@opal/core";
 import { Card as CardLayout, InputHorizontal, Section } from "@opal/layouts";
-import { SvgExpand, SvgFold, SvgSimpleLoader, SvgSliders } from "@opal/icons";
-import SwitchField from "@/refresh-components/form/SwitchField";
+import { SvgExpand, SvgFold, SvgSliders } from "@opal/icons";
+import { InputSwitchField } from "@opal/form";
 import useFilter from "@/hooks/useFilter";
 import EnabledCount from "@/lib/tools/components/EnabledCount";
 import { getActionIcon } from "@/lib/tools/utils";
@@ -54,7 +55,7 @@ export default function MCPServerCard({
   if (isLoading) {
     cardContent = (
       <Section padding={4}>
-        <SvgSimpleLoader />
+        <IconLoader />
       </Section>
     );
   } else if (hasTools) {
@@ -82,7 +83,7 @@ export default function MCPServerCard({
                     title={tool.name}
                     description={tool.description}
                   >
-                    <SwitchField
+                    <InputSwitchField
                       name={toolFieldName}
                       disabled={!isServerEnabled}
                     />
@@ -148,7 +149,7 @@ export default function MCPServerCard({
                   enabledCount={enabledCount}
                   totalCount={enabledTools.length}
                 />
-                <SwitchField
+                <InputSwitchField
                   name={serverEnabledField}
                   onCheckedChange={(checked) => {
                     enabledTools.forEach((tool) => {

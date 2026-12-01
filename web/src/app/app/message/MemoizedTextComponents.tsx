@@ -4,7 +4,7 @@ import { SourceIcon } from "@/components/SourceIcon";
 import { WebResultIcon } from "@/components/WebResultIcon";
 import { MinimalOnyxDocument, OnyxDocument } from "@/lib/search/types";
 import { SubQuestionDetail, CitationMap } from "../interfaces";
-import { ValidSources } from "@/lib/types";
+import { ValidSources } from "@/lib/connectors/types/source";
 import { ProjectFile } from "@/lib/projects/types";
 import { BlinkingBar } from "./BlinkingBar";
 import Text from "@/refresh-components/texts/Text";
@@ -230,7 +230,7 @@ export const MemoizedLink = memo(
           }
           // `inline`: a button is inline-block by default, which would break
           // the surrounding prose differently than the <a> it replaces.
-          className="inline cursor-pointer text-link hover:text-link-hover"
+          className="inline cursor-pointer underline underline-offset-2"
         >
           {rest.children}
         </button>
@@ -242,7 +242,7 @@ export const MemoizedLink = memo(
         href={url}
         target="_blank"
         rel="noopener noreferrer"
-        className="cursor-pointer text-link hover:text-link-hover"
+        className="cursor-pointer underline underline-offset-2"
       >
         {rest.children}
       </a>

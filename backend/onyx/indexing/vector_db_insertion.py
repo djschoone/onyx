@@ -1,13 +1,11 @@
 import time
 from collections.abc import Callable, Iterable
-from http import HTTPStatus
 from itertools import chain, groupby
 
-import httpx
 import sentry_sdk
 
 from onyx.connectors.models import ConnectorFailure, DocumentFailure
-from onyx.document_index.interfaces_new import (
+from onyx.document_index.interfaces import (
     DocumentIndex,
     DocumentInsertionRecord,
     IndexingMetadata,
@@ -17,16 +15,6 @@ from onyx.indexing.models import DocMetadataAwareIndexChunk
 from onyx.utils.logger import setup_logger
 
 logger = setup_logger()
-
-
-def _log_insufficient_storage_error(e: Exception) -> None:
-    if isinstance(e, httpx.HTTPStatusError):
-        if e.response.status_code == HTTPStatus.INSUFFICIENT_STORAGE:
-            logger.error(
-                "NOTE: HTTP Status 507 Insufficient Storage indicates "
-                "you need to allocate more memory or disk space to the "
-                "Vespa/index container."
-            )
 
 
 def write_chunks_to_vector_db_with_backoff(
@@ -82,9 +70,6 @@ def write_chunks_to_vector_db_with_backoff(
             e,
         )
 
-        # give some specific logging on this common failure case.
-        _log_insufficient_storage_error(e)
-
         # wait a couple seconds just to give the vector db a chance to recover
         time.sleep(2)
 
@@ -122,9 +107,6 @@ def write_chunks_to_vector_db_with_backoff(
             logger.exception(
                 "Failed to write document chunks for '%s' to vector db", doc_id
             )
-
-            # give some specific logging on this common failure case.
-            _log_insufficient_storage_error(e)
 
             failures.append(
                 ConnectorFailure(

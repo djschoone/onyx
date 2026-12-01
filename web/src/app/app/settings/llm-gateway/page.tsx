@@ -1,14 +1,14 @@
 "use client";
 
 import { useEffect } from "react";
-import { useTranslations } from "next-intl";
 import { useRouter } from "next/navigation";
+import { useTranslations } from "next-intl";
 import { EmptyMessageCard } from "@opal/components";
-import { useTierAtLeast } from "@/hooks/useTierAtLeast";
+import { useTierAtLeast } from "@/lib/tiers/hooks";
 import { useLanguageModels } from "@/lib/languageModels/hooks";
 import { hasVisibleLLMModel } from "@/lib/languageModels/utils";
 import { useSettings } from "@/lib/settings/hooks";
-import { LLM_GATEWAY_MIN_TIER } from "@/lib/tiers";
+import { LLM_GATEWAY_MIN_TIER } from "@/lib/tiers/utils";
 import { LLMGatewaySettings } from "@/views/SettingsPage";
 
 export default function LLMGatewayPage() {
@@ -20,7 +20,7 @@ export default function LLMGatewayPage() {
   const hasAccessibleGatewayModel = hasVisibleLLMModel(llmProviders);
   const hasAccess = gatewayTier && hasAccessibleGatewayModel;
   const isLoadingAccess = settings.isLoading || isLoading;
-  const gatewayDisabled: boolean =
+  const gatewayDisabled =
     !settings.isLoading && settings.llm_gateway_enabled === false;
 
   useEffect(() => {

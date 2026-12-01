@@ -1,6 +1,7 @@
 "use client";
 
 import { useRef, useCallback, useEffect, useMemo, useState } from "react";
+import { getSourceMetadata } from "@/lib/connectors/utils";
 import { usePathname, useRouter } from "next/navigation";
 import { useTranslations } from "next-intl";
 import { Section } from "@/layouts/general-layouts";
@@ -23,7 +24,6 @@ import {
   SvgTrash,
   SvgUnplug,
 } from "@opal/icons";
-import { getSourceMetadata } from "@/lib/sources";
 import {
   Card,
   InputTextArea,
@@ -35,12 +35,8 @@ import { InputSwitch } from "@opal/components";
 import { useUser } from "@/providers/UserProvider";
 import { useTheme } from "next-themes";
 import { MemoryItem, Permission, ThemePreference } from "@/lib/types";
-import {
-  DEFAULT_LOCALE,
-  LOCALE_ENDONYMS,
-  SUPPORTED_LOCALES,
-  type Locale,
-} from "@/i18n/config";
+import { type Locale } from "@/i18n/config";
+import { LanguageSelect } from "@/lib/app/components";
 import useUserPersonalization from "@/hooks/useUserPersonalization";
 import { SimpleModelSelector } from "@/lib/languageModels/components";
 import { structureValue } from "@/lib/languageModels/utils";
@@ -61,7 +57,7 @@ import {
 } from "@opal/components";
 import useFederatedOAuthStatus from "@/hooks/useFederatedOAuthStatus";
 import useCCPairs from "@/hooks/useCCPairs";
-import { ValidSources } from "@/lib/types";
+import { ValidSources } from "@/lib/connectors/types/source";
 import { ConnectorCredentialPairStatus } from "@/lib/connectors/types";
 import { ConfirmationModalLayout } from "@opal/layouts";
 import { BasicModalFooter, Modal } from "@opal/components";
@@ -79,8 +75,8 @@ import {
 } from "@/lib/constants/chatBackgrounds";
 import { SvgCheck } from "@opal/icons";
 import { cn } from "@opal/utils";
-import { useTierAtLeast } from "@/hooks/useTierAtLeast";
-import { Tier } from "@/lib/settings/types";
+import { useTierAtLeast } from "@/lib/tiers/hooks";
+import { Tier } from "@/lib/tiers/types";
 import { useIsSearchModeAvailable, useSettings } from "@/lib/settings/hooks";
 import {
   ALL_REASONING_STOPS,
@@ -89,11 +85,11 @@ import {
   UNSET_REASONING_STOP,
   reasoningStopIndex,
 } from "@/sections/model-selector/setting-controls";
-import { LLM_GATEWAY_MIN_TIER, tierAtLeast } from "@/lib/tiers";
+import { LLM_GATEWAY_MIN_TIER, tierAtLeast } from "@/lib/tiers/utils";
 import { Tooltip } from "@opal/components";
 import { useCloudSubscription } from "@/hooks/useCloudSubscription";
 import { useSmoothStreaming } from "@/hooks/useSmoothStreaming";
-import { hasPermission } from "@/lib/permissions";
+import { hasPermission } from "@/lib/permissions/utils";
 import {
   filterModelConfigurations,
   findDefaultModelDisplayName,
@@ -102,8 +98,9 @@ import {
 } from "@/lib/languageModels/options";
 import { useLanguageModels } from "@/lib/languageModels/hooks";
 import { DOCS_BASE_URL } from "@/lib/constants";
-import SimpleCollapsible from "@/refresh-components/SimpleCollapsible";
+import { Collapsible } from "@opal/components";
 import type { ErrorResponseBody } from "@/lib/fetcher";
+import OAuthProviderConnections from "@/sections/oauth-provider/OAuthProviderConnections";
 
 interface PAT {
   id: number;
@@ -500,7 +497,6 @@ function usePATCreation({
           token: data.token,
           name: newTokenName,
         });
-        toast.success(t("apiKeys.toasts.created"));
         await onCreateSuccess?.();
       } else {
         const errorData: ErrorResponseBody = await response.json();
@@ -551,7 +547,7 @@ function GeneralSettings() {
     updateUserLanguage,
   } = useUser();
   const { theme, setTheme, systemTheme } = useTheme();
-  const currentLanguage = user?.preferences?.language ?? DEFAULT_LOCALE;
+  const workspaceLanguage: Locale = useSettings().default_language;
 
   const tBg = useTranslations("common.chatBackgrounds");
   const bgLabels: Record<string, string> = {
@@ -590,7 +586,6 @@ function GeneralSettings() {
     updatePersonalizationField,
     handleSavePersonalization,
   } = useUserPersonalization(user, updateUserPersonalization, {
-    onSuccess: () => toast.success(t("profile.toasts.updated")),
     onError: () => toast.error(t("profile.toasts.updateFailed")),
   });
 
@@ -609,7 +604,6 @@ function GeneralSettings() {
     try {
       const response = await deleteAllChatSessions();
       if (response.ok) {
-        toast.success(t("dangerZone.deleteAllChats.toasts.deleted"));
         await refreshChatSessions();
         setShowDeleteConfirmation(false);
       } else {
@@ -850,21 +844,14 @@ function GeneralSettings() {
                 center
                 withLabel
               >
-                <InputSingleSelect
-                  value={currentLanguage}
-                  onValueChange={(value) => {
-                    // SAFETY: the options below only carry SUPPORTED_LOCALES
-                    // values, so the select can't emit anything else.
-                    updateUserLanguage(value as Locale).catch(() => {
+                <LanguageSelect
+                  value={user?.preferences?.language ?? null}
+                  globalDefault={workspaceLanguage}
+                  onChange={(language) => {
+                    updateUserLanguage(language).catch(() => {
                       toast.error(t("language.toasts.updateFailed"));
                     });
                   }}
-                  defaultOption={DEFAULT_LOCALE}
-                  placeholder={tInputSelect("placeholder.fallback")}
-                  options={SUPPORTED_LOCALES.map((locale) => ({
-                    value: locale,
-                    title: LOCALE_ENDONYMS[locale],
-                  }))}
                 />
               </InputHorizontal>
             </Section>
@@ -1019,7 +1006,6 @@ function PromptShortcuts() {
         if (response.ok) {
           setShortcuts((prev) => prev.filter((_, i) => i !== index));
           await refresh();
-          toast.success(t("promptShortcuts.toasts.deleted"));
         } else {
           throw new Error("Failed to delete shortcut");
         }
@@ -1054,7 +1040,6 @@ function PromptShortcuts() {
 
           if (response.ok) {
             await refresh();
-            toast.success(t("promptShortcuts.toasts.created"));
           } else {
             throw new Error("Failed to create shortcut");
           }
@@ -1073,7 +1058,6 @@ function PromptShortcuts() {
 
           if (response.ok) {
             await refresh();
-            toast.success(t("promptShortcuts.toasts.updated"));
           } else {
             throw new Error("Failed to update shortcut");
           }
@@ -1218,7 +1202,6 @@ function ChatPreferencesSettings() {
     updateUserPreferences,
     handleSavePersonalization,
   } = useUserPersonalization(user, updateUserPersonalization, {
-    onSuccess: () => toast.success(t("chats.toasts.saved")),
     onError: () => toast.error(t("chats.toasts.saveFailed")),
   });
   const [draftVoicePlaybackSpeed, setDraftVoicePlaybackSpeed] = useState(
@@ -1237,7 +1220,6 @@ function ChatPreferencesSettings() {
     }) => {
       try {
         await updateUserVoiceSettings(settings);
-        toast.success(t("chats.toasts.saved"));
       } catch {
         toast.error(t("chats.toasts.saveFailed"));
       }
@@ -1281,7 +1263,6 @@ function ChatPreferencesSettings() {
     async (value: number): Promise<void> => {
       try {
         await updateUserTemperatureDefault(value);
-        toast.success(t("chats.toasts.saved"));
       } catch {
         toast.error(t("chats.toasts.saveFailed"));
       }
@@ -1295,7 +1276,6 @@ function ChatPreferencesSettings() {
         await updateUserReasoningEffortDefault(
           ALL_REASONING_STOPS[effortStop] ?? null
         );
-        toast.success(t("chats.toasts.saved"));
       } catch {
         toast.error(t("chats.toasts.saveFailed"));
       }
@@ -1851,34 +1831,32 @@ function GatewayAccessSection({
 
             <Section gap={2} alignItems="start">
               {providerGroups.map((provider) => (
-                <SimpleCollapsible key={provider.id} defaultOpen={false}>
-                  <SimpleCollapsible.Header
-                    title={provider.name}
-                    description={t("gateway.provider.modelsAvailable", {
-                      count: provider.models.length,
-                    })}
-                    sizePreset="main-ui"
-                  />
-                  <SimpleCollapsible.Content>
-                    <Section gap={2} alignItems="start">
-                      {provider.models.map((model) => (
-                        <Section
-                          key={model.id}
-                          flexDirection="row"
-                          justifyContent="between"
-                          alignItems="center"
-                          height="fit"
-                          gap={2}
-                        >
-                          <Text font="main-ui-body" color="text-04">
-                            {model.name}
-                          </Text>
-                          <GatewayCopyValueButton value={model.id} />
-                        </Section>
-                      ))}
-                    </Section>
-                  </SimpleCollapsible.Content>
-                </SimpleCollapsible>
+                <Collapsible
+                  key={provider.id}
+                  defaultOpen={false}
+                  title={provider.name}
+                  description={t("gateway.provider.modelsAvailable", {
+                    count: provider.models.length,
+                  })}
+                >
+                  <Section gap={2} alignItems="start">
+                    {provider.models.map((model) => (
+                      <Section
+                        key={model.id}
+                        flexDirection="row"
+                        justifyContent="between"
+                        alignItems="center"
+                        height="fit"
+                        gap={2}
+                      >
+                        <Text font="main-ui-body" color="text-04">
+                          {model.name}
+                        </Text>
+                        <GatewayCopyValueButton value={model.id} />
+                      </Section>
+                    ))}
+                  </Section>
+                </Collapsible>
               ))}
             </Section>
           </Section>
@@ -2092,7 +2070,6 @@ function AccountsAccessSettings() {
             tokenCreation.closeTokenModal();
           }
           await mutate();
-          toast.success(t("apiKeys.toasts.deleted"));
           setTokenToDelete(null);
         } else {
           toast.error(t("apiKeys.toasts.deleteFailed"));
@@ -2123,8 +2100,10 @@ function AccountsAccessSettings() {
         });
 
         if (response.ok) {
-          toast.success(t("accounts.passwordModal.toasts.updated"));
           setShowPasswordModal(false);
+          // The server revoked every token. Clear the cached list first so
+          // a failed refetch cannot show revoked tokens.
+          await mutate([], { revalidate: true });
         } else {
           const errorData: ErrorResponseBody = await response.json();
           toast.error(
@@ -2135,7 +2114,7 @@ function AccountsAccessSettings() {
         toast.error(t("accounts.passwordModal.toasts.networkError"));
       }
     },
-    [t]
+    [mutate, t]
   );
 
   return (
@@ -2214,6 +2193,7 @@ function AccountsAccessSettings() {
               <ConfirmationModalLayout
                 icon={SvgLock}
                 title={t("accounts.passwordModal.title")}
+                description={t("accounts.passwordModal.description")}
                 submit={
                   <Button
                     disabled={isSubmitting || !dirty || !isValid}
@@ -2480,6 +2460,7 @@ function AccountsAccessSettings() {
             )}
           </Section>
         )}
+        <OAuthProviderConnections />
       </Section>
     </>
   );
@@ -2538,7 +2519,6 @@ function FederatedConnectorCard({
       );
 
       if (response.ok) {
-        toast.success(t("connectors.toasts.disconnected"));
         setShowDisconnectConfirmation(false);
         onDisconnectSuccess();
       } else {

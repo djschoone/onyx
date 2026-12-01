@@ -1,7 +1,12 @@
 import React from "react";
-import { render, screen, setupUser } from "@tests/setup/test-utils";
-import SimpleModelSelector from "@/lib/languageModels/components/SimpleModelSelector";
-import type { ModelOptionProvider } from "@/lib/languageModels/types";
+import { fireEvent, render, screen, setupUser } from "@tests/setup/test-utils";
+import SimpleModelSelector, {
+  SERVER_SEARCH_DEBOUNCE_MS,
+} from "@/lib/languageModels/components/SimpleModelSelector";
+import type {
+  ModelOptionProvider,
+  ModelPaging,
+} from "@/lib/languageModels/types";
 
 // The listbox renders through a portal; keep it inside the test container.
 jest.mock("react-dom", () => ({
@@ -18,12 +23,12 @@ const providers: ModelOptionProvider[] = [
     model_configurations: [
       {
         id: 11,
-        name: "gpt-4o",
+        name: "gpt-6-sol",
         is_visible: true,
         max_input_tokens: null,
         supports_image_input: true,
         supports_reasoning: false,
-        effectiveDisplayName: "GPT-4o",
+        effectiveDisplayName: "GPT-6 Sol",
       },
       {
         id: 12,
@@ -39,6 +44,24 @@ const providers: ModelOptionProvider[] = [
 ];
 
 describe("SimpleModelSelector", () => {
+  test("uses a supplied empty-state label without changing model selection", async () => {
+    const handleChange = jest.fn();
+    const user = setupUser();
+    render(
+      <SimpleModelSelector
+        providers={providers}
+        value={null}
+        placeholder="Use chat model"
+        onChange={handleChange}
+      />
+    );
+    const selector = screen.getByRole("combobox", { name: "Use chat model" });
+    expect(selector).toHaveValue("");
+    await user.click(selector);
+    await user.click(screen.getByRole("option", { name: /GPT-6 Sol/ }));
+    expect(handleChange).toHaveBeenCalledWith(11);
+  });
+
   test("nullable: nothing chosen shows the placeholder, never a fallback model", () => {
     render(
       <SimpleModelSelector
@@ -63,7 +86,7 @@ describe("SimpleModelSelector", () => {
         onChange={handleChange}
       />
     );
-    expect(screen.getByRole("combobox")).toHaveValue("GPT-4o");
+    expect(screen.getByRole("combobox")).toHaveValue("GPT-6 Sol");
 
     await user.click(screen.getByRole("combobox"));
     // One provider: no divider, and the list carries a search field.
@@ -84,9 +107,9 @@ describe("SimpleModelSelector", () => {
       />
     );
     await user.click(screen.getByRole("combobox"));
-    await user.click(screen.getByRole("option", { name: /GPT-4o/ }));
+    await user.click(screen.getByRole("option", { name: /GPT-6 Sol/ }));
     expect(handleChange).not.toHaveBeenCalled();
-    expect(screen.getByRole("combobox")).toHaveValue("GPT-4o");
+    expect(screen.getByRole("combobox")).toHaveValue("GPT-6 Sol");
   });
 
   test("nullable: re-picking the chosen model clears it", async () => {
@@ -101,7 +124,7 @@ describe("SimpleModelSelector", () => {
       />
     );
     await user.click(screen.getByRole("combobox"));
-    await user.click(screen.getByRole("option", { name: /GPT-4o/ }));
+    await user.click(screen.getByRole("option", { name: /GPT-6 Sol/ }));
     expect(handleChange).toHaveBeenCalledWith(null);
   });
 
@@ -136,7 +159,7 @@ describe("SimpleModelSelector", () => {
       screen.getByRole("option", { name: /Claude Sonnet 4/ })
     ).toBeInTheDocument();
     expect(
-      screen.queryByRole("option", { name: /GPT-4o/ })
+      screen.queryByRole("option", { name: /GPT-6 Sol/ })
     ).not.toBeInTheDocument();
   });
 
@@ -161,7 +184,7 @@ describe("SimpleModelSelector", () => {
     render(
       <SimpleModelSelector
         nullable
-        globalDefault={{ description: "GPT-4o" }}
+        globalDefault={{ description: "GPT-6 Sol" }}
         providers={providers}
         value={null}
         onChange={handleChange}
@@ -171,7 +194,7 @@ describe("SimpleModelSelector", () => {
 
     await user.click(screen.getByRole("combobox"));
     const row = screen.getByRole("option", { name: /Global Default/ });
-    expect(row).toHaveTextContent("GPT-4o");
+    expect(row).toHaveTextContent("GPT-6 Sol");
     // Re-picking the row is a no-op: null has nothing to clear into.
     await user.click(row);
     expect(handleChange).not.toHaveBeenCalled();
@@ -220,6 +243,53 @@ describe("SimpleModelSelector", () => {
     );
     await user.click(screen.getByRole("combobox"));
     expect(screen.queryByRole("option")).not.toBeInTheDocument();
+  });
+
+  test("modelPaging: the end of the list loads more, a miss searches the server", async () => {
+    jest.useFakeTimers();
+    const user = setupUser({ advanceTimers: jest.advanceTimersByTime });
+    const modelPaging: ModelPaging = {
+      hasMore: true,
+      isLoading: false,
+      loadMore: jest.fn().mockResolvedValue(true),
+      search: jest.fn().mockResolvedValue(true),
+      searchHasMore: false,
+      loadMoreSearch: jest.fn().mockResolvedValue(undefined),
+    };
+    try {
+      render(
+        <SimpleModelSelector
+          providers={providers}
+          value={11}
+          onChange={jest.fn()}
+          modelPaging={modelPaging}
+        />
+      );
+      await user.click(screen.getByRole("combobox"));
+      // jsdom lays nothing out, so any scroll lands at the end of the rows.
+      fireEvent.scroll(screen.getByRole("listbox"));
+      // One page request per scroll, for the providers whose rows are on show.
+      expect(modelPaging.loadMore).toHaveBeenCalledTimes(1);
+      expect(modelPaging.loadMore).toHaveBeenCalledWith([1]);
+
+      const search = screen.getByRole("textbox", { name: "Search" });
+      await user.type(search, "gpt");
+      jest.advanceTimersByTime(SERVER_SEARCH_DEBOUNCE_MS);
+      expect(modelPaging.search).not.toHaveBeenCalled();
+
+      await user.clear(search);
+      await user.type(search, "claude");
+      jest.advanceTimersByTime(SERVER_SEARCH_DEBOUNCE_MS);
+      expect(modelPaging.search).toHaveBeenCalledWith("claude");
+
+      // Clearing forgets the query, so the same miss searches again.
+      await user.clear(search);
+      await user.type(search, "claude");
+      jest.advanceTimersByTime(SERVER_SEARCH_DEBOUNCE_MS);
+      expect(modelPaging.search).toHaveBeenCalledTimes(2);
+    } finally {
+      jest.useRealTimers();
+    }
   });
 
   test("renders an empty list without options", async () => {

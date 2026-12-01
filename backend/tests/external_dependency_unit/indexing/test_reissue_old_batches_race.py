@@ -24,7 +24,6 @@ from onyx.db.models import ConnectorCredentialPair, IndexAttempt
 from onyx.db.search_settings import get_current_search_settings
 from onyx.file_store.document_batch_storage import (
     DocumentBatchStorage,
-    FileStoreDocumentBatchStorage,
     get_document_batch_storage,
 )
 from onyx.file_store.file_store import S3BackedFileStore, get_default_file_store
@@ -49,7 +48,7 @@ def cc_pair(
         yield pair
     finally:
         db_session.rollback()
-        get_document_batch_storage(pair.id, 0).cleanup_all_batches()
+        get_document_batch_storage(pair.id, 0, is_backfill=False).cleanup_all_batches()
         db_session.query(IndexAttempt).filter(
             IndexAttempt.connector_credential_pair_id == pair.id
         ).delete(synchronize_session="fetch")
@@ -143,11 +142,15 @@ def attempts(
     """A failed attempt with three batches in the file store, and the attempt
     that resumes it."""
     old_attempt = _make_attempt(db_session, cc_pair.id, IndexingStatus.FAILED)
-    old_storage = get_document_batch_storage(cc_pair.id, old_attempt.id)
+    old_storage = get_document_batch_storage(
+        cc_pair.id, old_attempt.id, is_backfill=False
+    )
     for batch_num in range(_OLD_BATCH_COUNT):
         old_storage.store_batch(batch_num, [make_doc(_doc_id(batch_num))])
     new_attempt = _make_attempt(db_session, cc_pair.id, IndexingStatus.IN_PROGRESS)
-    new_storage = get_document_batch_storage(cc_pair.id, new_attempt.id)
+    new_storage = get_document_batch_storage(
+        cc_pair.id, new_attempt.id, is_backfill=False
+    )
     return old_attempt, new_attempt, old_storage, new_storage
 
 
@@ -228,13 +231,10 @@ def test_batch_deleted_while_being_moved(
 ) -> None:
     """The re-issue lists and moves a batch while an old task deletes it. The
     moved record must not point at an object the delete removed."""
-    # The delete is paused through the S3 client's delete_object.
+    # The delete is paused through an S3BackedFileStore method.
     if not isinstance(get_default_file_store(), S3BackedFileStore):
         pytest.skip("Needs the S3 file store backend")
     old_attempt, new_attempt, old_storage, new_storage = attempts
-    assert isinstance(old_storage, FileStoreDocumentBatchStorage)
-    assert isinstance(old_storage.file_store, S3BackedFileStore)
-    s3_client = old_storage.file_store._get_s3_client()
     app = MagicMock()
     result: list[int] = []
 
@@ -263,19 +263,24 @@ def test_batch_deleted_while_being_moved(
         finally:
             cursor.close()
 
-    real_delete_object: Callable[..., Any] = s3_client.delete_object
+    delete_legacy_object: Callable[[S3BackedFileStore, str, str], None] = (
+        S3BackedFileStore._delete_legacy_object
+    )
 
     # The delete has read the batch's record and is about to remove its object.
-    def reissue_during_delete(**kwargs: Any) -> Any:
+    def reissue_during_delete(store: S3BackedFileStore, bucket: str, key: str) -> None:
         reissue_thread.start()
         _wait_until_lock_wait(reissue_thread, reissue_pids)
-        return real_delete_object(**kwargs)
+        delete_legacy_object(store, bucket, key)
 
     engine = db_session.get_bind()
     event.listen(engine, "checkout", record_reissue_pid)
     try:
         with patch.object(
-            s3_client, "delete_object", side_effect=reissue_during_delete
+            S3BackedFileStore,
+            "_delete_legacy_object",
+            autospec=True,
+            side_effect=reissue_during_delete,
         ):
             _old_task_finishes(old_storage, 1)
     finally:
@@ -310,11 +315,15 @@ def test_count_from_attempt_that_fetched_nothing(
     """The attempt before the resume failed before it fetched anything, so its
     count does not cover the batches an earlier attempt left."""
     old_attempt = _make_attempt(db_session, cc_pair.id, IndexingStatus.FAILED)
-    old_storage = get_document_batch_storage(cc_pair.id, old_attempt.id)
+    old_storage = get_document_batch_storage(
+        cc_pair.id, old_attempt.id, is_backfill=False
+    )
     old_storage.store_batch(7, [make_doc(_doc_id(7))])
     empty_attempt = _make_attempt(db_session, cc_pair.id, IndexingStatus.FAILED)
     new_attempt = _make_attempt(db_session, cc_pair.id, IndexingStatus.IN_PROGRESS)
-    new_storage = get_document_batch_storage(cc_pair.id, new_attempt.id)
+    new_storage = get_document_batch_storage(
+        cc_pair.id, new_attempt.id, is_backfill=False
+    )
 
     app = MagicMock()
     next_batch_num = _reissue(

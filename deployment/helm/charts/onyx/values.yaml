@@ -153,7 +153,7 @@ opensearch:
 
   image:
     repository: "opensearchproject/opensearch"
-    tag: ""  # Empty uses chart's appVersion (3.4.0).
+    tag: ""  # Empty uses the opensearch subchart's appVersion.
 
   # The security plugin requires OPENSEARCH_INITIAL_ADMIN_PASSWORD for
   # OpenSearch 2.12+.
@@ -201,6 +201,19 @@ autoscaling:
 
 inferenceCapability:
   extraEnv: []
+  # Optional Hugging Face cache volume. Without one, a model that the image
+  # does not bundle (only the default model is bundled; nomic is not) downloads
+  # again on every pod start. At startup, the model server copies the bundled
+  # model into the volume. The chart does not create the claim. With a
+  # ReadWriteOnce claim, keep replicaCount at 1 and set strategy.type: Recreate.
+  # Give indexCapability its own claim.
+  # volumes:
+  #   - name: hf-cache
+  #     persistentVolumeClaim:
+  #       claimName: onyx-inference-model-hf-cache
+  # volumeMounts:
+  #   - name: hf-cache
+  #     mountPath: /app/.cache/huggingface
   volumes: []
   volumeMounts: []
   service:
@@ -278,6 +291,7 @@ inferenceCapability:
 
 indexCapability:
   extraEnv: []
+  # Optional Hugging Face cache volume: see inferenceCapability.volumes.
   volumes: []
   volumeMounts: []
   service:
@@ -412,7 +426,7 @@ nginx:
     # The ingress-nginx subchart doesn't auto-detect our custom ConfigMap changes.
     # Workaround: Helm upgrade will restart if the following annotation value changes.
     podAnnotations:
-      onyx.app/nginx-config-version: "7"
+      onyx.app/nginx-config-version: "12"
 
     # Propagate DOMAIN into nginx so server_name continues to use the same env var
     extraEnvs:
@@ -420,6 +434,8 @@ nginx:
         value: localhost
 
     config:
+      # Mitigate CVE-2026-123007 and CVE-2026-123633 in the retired controller.
+      use-http2: "false"
       # Hide the nginx version in Server headers/error pages. Set via the
       # controller's supported knob — do NOT put `server_tokens` in the
       # http-snippet files: ingress-nginx already emits the directive in the
@@ -624,10 +640,21 @@ api:
   # every replica at once, and a lone not-ready pod leaves the Service empty.
   # Do NOT put /health/ready on the liveness probe.
   #
-  # Liveness and startup probes stay opt-in. Size a startupProbe for the longest
-  # migration you expect, or it kills the pod mid-migration.
+  # Liveness and startup probes stay opt-in. /health answers only after startup:
+  # the migrations, then the wait for the model server to load a self-hosted
+  # embedding model, with a download if it is not cached (up to
+  # LOCAL_EMBEDDING_MODEL_STARTUP_TIMEOUT, 1800 s by default). A livenessProbe
+  # with no startupProbe therefore restarts the pod during a download. Size the
+  # startupProbe (periodSeconds x failureThreshold) for the longest migration
+  # you expect plus that timeout.
   #
   # Example:
+  # startupProbe:
+  #   httpGet:
+  #     path: /health
+  #     port: api-server-port
+  #   periodSeconds: 10
+  #   failureThreshold: 200  # 2000 s
   # readinessProbe:
   #   httpGet:
   #     path: /health/ready
@@ -1156,7 +1183,7 @@ slackbot:
 # Allows LLMs to use Onyx like invoking tools or accessing resources
 mcpServer:
   extraEnv: []
-  enabled: false  # Disabled by default
+  enabled: true  # Set to false to disable the MCP server and its routes
   replicaCount: 1
   image:
     repository: onyxdotapp/onyx-backend
@@ -1306,6 +1333,52 @@ redis:
           requests:
             storage: 1Gi
 
+# In-cluster S3 object store (SeaweedFS), which replaces the bundled MinIO. While
+# minio.enabled is also true, writes reach both stores, reads fall back to MinIO,
+# and a Job copies MinIO's files. See MIGRATION.md.
+objectStore:
+  # Unset follows minio.enabled, so installs on external storage stay as they are.
+  enabled: null
+  # The defaults live in the chart templates, since `helm upgrade --reuse-values`
+  # keeps an older release's values, which have no objectStore. Unset, these
+  # take chrislusf/seaweedfs 4.47 by digest, S3 on port 8333, 100m CPU and 256Mi
+  # requested, a 2Gi limit, UID 1000, a read-only root file system and no
+  # capabilities. A value set here replaces the default whole. On OpenShift, set
+  # podSecurityContext: {} so the cluster assigns the UID.
+  # image: {}
+  # service: {}
+  # resources: {}
+  # podSecurityContext: {}
+  # securityContext: {}
+  # The PVC survives upgrade, rollback and uninstall, and must hold MinIO's data.
+  # Size and storage class follow minio.persistence unless set here.
+  persistence:
+    # size: 30Gi
+    # storageClass: ""
+    annotations: {}
+  podAnnotations: {}
+  podLabels: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  priorityClassName: ""
+  # Copies the bundled MinIO's files into the object store while the app serves.
+  # Scheduling defaults to api's. The Job reruns when its spec changes. Unset, it
+  # is enabled, finishes only after a pass copies nothing and 600 seconds have
+  # passed (so writes from pods still on the old release are included), runs 16
+  # workers, retries 20 times, and takes 100m CPU and 256Mi with a 1Gi limit.
+  legacyCopy:
+    # enabled: true
+    # settleSeconds: 600
+    # workers: 16
+    # backoffLimit: 20
+    # resources: {}
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+
+# Bundled MinIO, the legacy store the copy reads from. Keep it enabled until the
+# copy completes. New installs set enabled: false and objectStore.enabled: true.
 minio:
   enabled: true
   mode: standalone
@@ -1326,6 +1399,10 @@ minio:
     enabled: true
     size: 30Gi
     storageClass: ""
+    # Retiring MinIO disables this subchart, which must not delete its data.
+    annotations:
+      helm.sh/resource-policy: keep
+      argocd.argoproj.io/sync-options: Prune=false
   service:
     type: ClusterIP
     port: 9000
@@ -1411,17 +1488,6 @@ externalSecret:
 # SALESFORCE_CLIENT_ID, SALESFORCE_CLIENT_SECRET, BRAINTRUST_API_KEY).
 # Typically set to the same value as externalSecret.secretName.
 extraEnvFromSecret: ""
-
-# -- Safeguards against destructive upgrades from chart 0.4.x. Chart 0.5.0
-# removed the bundled Vespa subchart; the check below fails `helm upgrade`
-# if the legacy `da-vespa` StatefulSet is still in the namespace, so
-# the StatefulSet and its Vespa data volume are not silently deleted.
-# Set `acknowledged: true` once you've migrated to external Vespa, or
-# `enabled: false` to disable the check entirely.
-# See deployment/helm/MIGRATION.md.
-legacyVespaCheck:
-  enabled: true
-  acknowledged: false
 
 # -- Governs all Secrets created or used by this chart. Values set by this chart will be base64 encoded in the k8s cluster.
 auth:
@@ -1622,7 +1688,8 @@ configMap:
   # See deployment/helm/README.md for the external-Redis / ElastiCache path.
   # Air-gapped deployments: set to "true" to disable outbound calls to
   # onyx-controlled endpoints (recommended-models sync, remote model catalog
-  # lookup). Inbound traffic and user-configured integrations are unaffected.
+  # lookup, release notes). Inbound traffic and user-configured integrations
+  # are unaffected.
   ONYX_AIRGAPPED: ""
   # Redis socket deadlines in seconds for the app client (not Celery), default
   # 30 and 10. A peer that stops replying but keeps the TCP session open raises
@@ -1671,8 +1738,8 @@ configMap:
   EMAIL_FROM: ""
   # Optional comma-separated BCC archive recipients for all emails
   EMAIL_ARCHIVE_BCC_ADDRESSES: ""
-  # MinIO/S3 Configuration override
-  S3_ENDPOINT_URL: ""  # only used if minio is not enabled
+  # External S3 configuration
+  S3_ENDPOINT_URL: ""  # ignored while objectStore or minio is enabled
   S3_FILE_STORE_BUCKET_NAME: ""
   # Azure Blob Storage file store (set FILE_STORE_BACKEND: "azure" and
   # minio.enabled: false). Auth priority: AZURE_STORAGE_CONNECTION_STRING,
@@ -1715,6 +1782,10 @@ configMap:
   ASYM_PASSAGE_PREFIX: ""
   DISABLE_RERANK_FOR_STREAMING: ""
   MODEL_SERVER_PORT: ""
+  # Seconds the API server waits on startup for the model server to load a
+  # self-hosted embedding model, including a download if it is not cached;
+  # "" = 1800. Startup fails when the wait runs out. "0" disables the wait.
+  LOCAL_EMBEDDING_MODEL_STARTUP_TIMEOUT: ""
   MIN_THREADS_ML_MODELS: ""
   # Indexing Configs
   NUM_INDEXING_WORKERS: ""
@@ -1723,6 +1794,9 @@ configMap:
   INDEXING_WORKER_MEMORY_LIMIT_MB: ""
   INDEXING_WORKER_TRACEMALLOC: ""
   DISABLE_INDEX_UPDATE_ON_SWAP: ""
+  # Index spreadsheets and other tabular files (xlsx, Google Sheets, CSV, TSV)
+  # by title only, with "<content-skipped>" as their content; "" = false
+  SKIP_SPREADSHEET_CONTENT: ""
   # Re-chunk tabular documents indexed by an older chunking strategy, in place
   # and without re-crawling the source; "" = false. Only arms the migration: a
   # stored record stops it once done, so it is safe to leave set.
@@ -1749,6 +1823,13 @@ configMap:
   BOX_PERMISSION_GROUP_SYNC_FREQUENCY: ""
   GONG_CONNECTOR_START_TIME: ""
   ZOOM_TRANSCRIPT_LAG_BUFFER_HOURS: ""
+  ZOOM_PERMISSION_GROUP_SYNC_FREQUENCY: ""
+  ZOOM_PERMISSION_DOC_SYNC_FREQUENCY: ""
+  LINEAR_PERMISSION_GROUP_SYNC_FREQUENCY: ""
+  LINEAR_PERMISSION_DOC_SYNC_FREQUENCY: ""
+  YOUTRACK_PERMISSION_GROUP_SYNC_FREQUENCY: ""
+  YOUTRACK_PERMISSION_DOC_SYNC_FREQUENCY: ""
+  HUBSPOT_PERMISSION_DOC_SYNC_FREQUENCY: ""
   NOTION_CONNECTOR_DISABLE_RECURSIVE_PAGE_LOOKUP: ""
   # Push every successfully indexed public-connector document to an external
   # HTTP endpoint (failures never fail indexing). Intended for non-EE
@@ -1762,13 +1843,10 @@ configMap:
   CELERY_WORKER_LIGHT_CONCURRENCY: ""
   CELERY_WORKER_LIGHT_PREFETCH_MULTIPLIER: ""
   CELERY_WORKER_USER_FILE_PROCESSING_CONCURRENCY: ""
-  # Per-connector external group sync lock TTL in seconds (default 300); raise
-  # toward the 6h crawl deadline if group syncs run long, so periodic
-  # re-dispatches can't start concurrent duplicate syncs.
-  CELERY_EXTERNAL_GROUP_SYNC_LOCK_TIMEOUT: ""
-  # Per-connector document permission sync lock TTL in seconds (default 3600);
-  # raise it if a sync loses its lock mid-run ("lock that's no longer owned").
-  CELERY_PERMISSIONS_SYNC_LOCK_TIMEOUT: ""
+  # Time limit in seconds for one group sync (default: JOB_TIMEOUT_SECONDS, 6h);
+  # raise it for a source whose group sync takes longer. A doc permission sync
+  # has no time limit. It stops after an hour without progress.
+  PERMISSION_SYNC_TIMEOUT_SECONDS: ""
   # Document-index sync beat lock TTL in seconds (default 120); raise it if the
   # sync pass aborts with "no longer owned" or "Lock not owned on completion".
   CELERY_DOCUMENT_SYNC_BEAT_LOCK_TIMEOUT: ""
@@ -1802,10 +1880,9 @@ configMap:
   SANDBOX_BACKEND: "kubernetes"
   SANDBOX_NAMESPACE: "onyx-sandboxes"
   SANDBOX_SERVICE_ACCOUNT_NAME: "sandbox"
-  # ONYX_SERVER_URL must be the full API base URL, path prefix included — e.g.
-  # "https://onyx.example/api" through the public proxy, or
-  # "http://<release>-api-service.<ns>.svc.cluster.local:8080" directly at the
-  # API service (no prefix). It is required when ENABLE_CRAFT=true.
+  # ONYX_SERVER_URL defaults to the chart's internal API Service when Craft is enabled.
+  # Set an explicit full API base URL, including any path prefix, to override it:
+  # ONYX_SERVER_URL: "https://onyx.example/api"
   SANDBOX_PROXY_CA_SECRET: "sandbox-proxy-ca"
   SANDBOX_PROXY_CA_CONFIGMAP: "sandbox-proxy-ca-bundle"
 # -- Craft sandbox RBAC (rendered when configMap.ENABLE_CRAFT=true).
@@ -1833,6 +1910,17 @@ craft:
 # -- Sandbox Pod scheduling (rendered into the sandbox-pod PodTemplate).
 # Image/resources/ports come from the configMap.SANDBOX_* keys.
 sandboxPod:
+  # Onyx tests the default runtime with NET_ADMIN and iptables enabled.
+  # If you change either setting, verify sandbox isolation and network restrictions.
+  # Allow proxy traffic; block direct internet, DNS, internal services, nodes,
+  # and cloud metadata over IPv4 and IPv6.
+  # Optional, cluster-provided RuntimeClass (for example gvisor or kata).
+  runtimeClassName: ""
+  # Install firewall rules using NET_ADMIN. If false, the cluster must enforce
+  # proxy-only access from pod creation. Runtime isolation alone is not enough.
+  netAdminLockdown: true
+  # Shared OpenCode, sidecar, and preview listener. Set to "::" for IPv6-only pods.
+  listenHost: "0.0.0.0"
   nodeSelector:
     onyx.app/workload: sandbox
   tolerations:
@@ -1867,11 +1955,17 @@ sandboxImagePrepull:
 
 # -- Sandbox egress proxy.
 sandboxProxy:
-  # Allow IPv6 (::/0 minus link-local/IMDS) egress from the proxy. OFF by default: the AWS
-  # VPC CNI network-policy agent intermittently fails to program IPv6 ipBlocks into the
-  # egress eBPF map (EINVAL), leaving it empty and fail-closed (proxy pods crash-loop), and
-  # single-stack IPv4 clusters have no IPv6 egress to gate. Enable ONLY on dual-stack
-  # clusters, where an Egress policy without an IPv6 allow silently drops all IPv6 egress.
+  # Explicit IPv6-only mode. Existing installations retain IPv4 listeners.
+  listenHost: "0.0.0.0"
+  # Requires restricted pod ingress; the proxy still checks sandbox identity.
+  allowGlobalClients: false
+  # Deny sandbox requests to these VPC, pod, Service, and node networks.
+  # Required for IPv6 or global clients, including globally routable internal ranges.
+  internalCIDRs: []
+  # Allow public IPv6 egress from the proxy; requires internalCIDRs.
+  # Enable for IPv6-only clusters. This does not select the sandbox address family.
+  # Listeners and Services must use the primary pod IP family; secondary IPv6
+  # sandbox addresses on IPv4-primary dual-stack clusters are not supported.
   egressAllowIPv6: false
   replicaCount: 2
   terminationGracePeriodSeconds: 200

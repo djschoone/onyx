@@ -1,4 +1,13 @@
 import { APIRequestContext, expect, APIResponse } from "@playwright/test";
+import { CI_OPENAI_MODEL } from "@tests/e2e/constants";
+import {
+  MOCK_LLM_API_KEY,
+  MOCK_LLM_DEFAULT_MODEL,
+  MOCK_LLM_MAX_INPUT_TOKENS,
+  MOCK_LLM_MODELS,
+  MOCK_LLM_PROVIDER_NAME,
+  mockLlmApiBase,
+} from "@tests/e2e/utils/mockLlm";
 import type { ProjectFile, UserFileStatus } from "@/lib/projects/types";
 
 // type-only import: loading the enum at runtime would pull app modules into the test runner
@@ -85,7 +94,7 @@ export interface CreateAgentOptions {
  *
  * **LLM Providers:**
  * - `listLlmProviders()` - Lists LLM providers (admin endpoint, includes is_public)
- * - `ensurePublicProvider(name?)` - Idempotently creates a public default LLM provider
+ * - `ensurePublicProvider()` - Idempotently makes the public mock LLM provider the default
  * - `createRestrictedProvider(name, groupId)` - Creates a restricted LLM provider assigned to a group
  * - `setProviderAsDefault(id)` - Sets an LLM provider as the default for chat
  * - `deleteProvider(id)` - Deletes an LLM provider
@@ -94,6 +103,7 @@ export interface CreateAgentOptions {
  * - `getUserGroups()` - Lists all user groups (including default system groups)
  * - `createUserGroup(name)` - Creates a user group
  * - `addUsersToGroup(groupId, userIds)` - Adds users to a user group
+ * - `getUserGroupPermissions(groupId)` - Lists group permission grants
  * - `setUserGroupPermissions(groupId, permissions)` - Replaces group permission grants
  * - `deleteUserGroup(id)` - Deletes a user group
  *
@@ -316,7 +326,9 @@ export class OnyxApiClient {
     groups: number[] = []
   ): Promise<number> {
     const response = await this.post(
-      "/manage/admin/connector-with-mock-credential",
+      // Created paused: an index attempt on the empty file list fails, and the
+      // repeated-error alert toast then covers the page for later tests.
+      "/manage/admin/connector-with-mock-credential?paused=true",
       {
         name: connectorName,
         source: "file",
@@ -339,11 +351,8 @@ export class OnyxApiClient {
 
     const ccPairId = responseData.data;
     this.log(
-      `Created file connector: ${connectorName} (CC Pair ID: ${ccPairId})`
+      `Created paused file connector: ${connectorName} (CC Pair ID: ${ccPairId})`
     );
-
-    // Pause the connector immediately to prevent indexing during tests
-    await this.pauseConnector(ccPairId);
 
     return ccPairId;
   }
@@ -579,7 +588,7 @@ export class OnyxApiClient {
           name: providerName,
           provider: "openai",
           api_key: E2E_LLM_PROVIDER_API_KEY,
-          default_model_name: "gpt-4o",
+          default_model_name: CI_OPENAI_MODEL,
           is_public: false,
           groups: [groupId],
           personas: [],
@@ -614,7 +623,7 @@ export class OnyxApiClient {
           personas: agentIds,
           model_configurations: [
             {
-              name: "gpt-4o",
+              name: CI_OPENAI_MODEL,
               custom_display_name: providerName,
               is_visible: true,
             },
@@ -650,7 +659,7 @@ export class OnyxApiClient {
           is_public: true,
           groups: [],
           personas: [],
-          model_configurations: [{ name: "gpt-4o", is_visible: true }],
+          model_configurations: [{ name: CI_OPENAI_MODEL, is_visible: true }],
         },
       }
     );
@@ -667,66 +676,75 @@ export class OnyxApiClient {
   /**
    * Lists LLM providers visible to the admin (includes `is_public`).
    *
-   * @returns Array of LLM providers with id and is_public fields
+   * @returns Array of LLM providers with id, name, and is_public fields
    */
   async listLlmProviders(): Promise<
     Array<{
       id: number;
+      name: string;
       is_public?: boolean;
     }>
   > {
     const response = await this.get("/admin/llm/provider");
     const data = await this.handleResponse<{
-      providers: Array<{ id: number; is_public?: boolean }>;
+      providers: Array<{ id: number; name: string; is_public?: boolean }>;
     }>(response, "Failed to list LLM providers");
     return data.providers;
   }
 
   /**
-   * Ensure at least one public LLM provider exists and is set as default.
+   * Ensure the public mock LLM provider exists, points at the mock LLM
+   * server's default script, and is the default for chat.
    *
-   * Idempotent — returns `null` if a public provider already exists,
+   * Idempotent — returns `null` if the provider already existed,
    * or the new provider ID if one was created.
    *
-   * @param providerName - Name for the provider (default: "PW Default Provider")
    * @returns The provider ID if one was created, or `null` if already present
    */
-  async ensurePublicProvider(
-    providerName: string = "PW Default Provider"
-  ): Promise<number | null> {
+  async ensurePublicProvider(): Promise<number | null> {
     const providers = await this.listLlmProviders();
-    const hasPublic = providers.some((p) => p.is_public);
+    const existing = providers.find((p) => p.name === MOCK_LLM_PROVIDER_NAME);
 
-    if (hasPublic) {
-      return null;
-    }
-
-    const defaultModelName = "gpt-4o";
     const response = await this.request.put(
-      `${this.baseUrl}/admin/llm/provider?is_creation=true`,
+      `${this.baseUrl}/admin/llm/provider${existing ? "" : "?is_creation=true"}`,
       {
         data: {
-          name: providerName,
-          provider: "openai",
-          api_key: E2E_LLM_PROVIDER_API_KEY,
+          id: existing?.id,
+          name: MOCK_LLM_PROVIDER_NAME,
+          provider: "openai_compatible",
+          api_key: MOCK_LLM_API_KEY,
+          api_key_changed: true,
+          api_base: mockLlmApiBase(),
           is_public: true,
           groups: [],
           personas: [],
-          model_configurations: [{ name: defaultModelName, is_visible: true }],
+          model_configurations: MOCK_LLM_MODELS.map((model) => ({
+            name: model.name,
+            custom_display_name: model.displayName,
+            is_visible: true,
+            max_input_tokens: MOCK_LLM_MAX_INPUT_TOKENS,
+            supports_image_input: true,
+          })),
         },
       }
     );
 
     const responseData = await this.handleResponse<{ id: number }>(
       response,
-      "Failed to create public provider"
+      "Failed to upsert the mock LLM provider"
     );
 
     // Set as default so get_default_llm() works (needed for tokenization, etc.)
-    await this.setProviderAsDefault(responseData.id, defaultModelName);
+    await this.setProviderAsDefault(
+      responseData.id,
+      MOCK_LLM_DEFAULT_MODEL.name
+    );
 
+    if (existing) {
+      return null;
+    }
     this.log(
-      `Created public LLM provider: ${providerName} (ID: ${responseData.id})`
+      `Created mock LLM provider: ${MOCK_LLM_PROVIDER_NAME} (ID: ${responseData.id})`
     );
     return responseData.id;
   }
@@ -777,43 +795,61 @@ export class OnyxApiClient {
   }
 
   /**
-   * Creates or updates a per-model cost override.
+   * Creates a cost override for a provider's first model configuration.
    *
-   * @param model - Model id the negotiated rate applies to
-   * @returns The model id, for asserting the row renders
+   * @param providerId - LLM provider whose first model gets the override
+   * @returns The model configuration id (for cleanup) and the display name
+   * the override card shows
    */
-  async upsertCostOverride(model: string): Promise<string> {
-    const response = await this.put("/admin/cost-overrides", {
-      model,
+  async createCostOverride(
+    providerId: number
+  ): Promise<{ modelConfigurationId: number; modelDisplayName: string }> {
+    const providersResponse = await this.get("/admin/llm/provider");
+    const { providers } = await this.handleResponse<{
+      providers: Array<{
+        id: number;
+        model_configurations: Array<{ id: number }>;
+      }>;
+    }>(providersResponse, "Failed to list LLM providers");
+    const modelConfigurationId = providers.find((p) => p.id === providerId)
+      ?.model_configurations[0]?.id;
+    if (modelConfigurationId === undefined) {
+      throw new Error(`Provider ${providerId} has no model configuration`);
+    }
+
+    const response = await this.post("/admin/cost-overrides", {
+      model_configuration_id: modelConfigurationId,
       input_cost_per_mtok: 2.5,
       output_cost_per_mtok: 10,
     });
-
-    await this.handleResponse(
+    const override = await this.handleResponse<{ model_display_name: string }>(
       response,
-      `Failed to upsert cost override ${model}`
+      `Failed to create cost override for model ${modelConfigurationId}`
     );
 
-    this.log(`Upserted cost override: ${model}`);
-    return model;
+    this.log(`Created cost override: ${modelConfigurationId}`);
+    return {
+      modelConfigurationId,
+      modelDisplayName: override.model_display_name,
+    };
   }
 
   /**
-   * Deletes a per-model cost override.
+   * Deletes a model configuration's cost override.
    *
-   * @param model - Model id whose override should be removed
+   * @param modelConfigurationId - Model configuration whose override is removed
    */
-  async deleteCostOverride(model: string): Promise<void> {
+  async deleteCostOverride(modelConfigurationId: number): Promise<void> {
     const response = await this.delete(
-      `/admin/cost-overrides/${encodeURIComponent(model)}`
+      `/admin/cost-overrides/${modelConfigurationId}`
     );
 
     await this.handleResponseSoft(
       response,
-      `Failed to delete cost override ${model}`
+      `Failed to delete cost override ${modelConfigurationId}`
     );
 
-    this.log(`Deleted cost override: ${model}`);
+    this.log(`Deleted cost override: ${modelConfigurationId}`);
   }
 
   /**
@@ -865,6 +901,19 @@ export class OnyxApiClient {
       `Failed to add users to group ${groupId}`
     );
     this.log(`Added ${userIds.length} user(s) to user group: ${groupId}`);
+  }
+
+  /**
+   * Lists the toggleable permissions granted to a user group.
+   */
+  async getUserGroupPermissions(groupId: number): Promise<string[]> {
+    const response = await this.get(
+      `/manage/admin/user-group/${groupId}/permissions`
+    );
+    return await this.handleResponse<string[]>(
+      response,
+      `Failed to get permissions for user group ${groupId}`
+    );
   }
 
   /**
@@ -1095,7 +1144,7 @@ export class OnyxApiClient {
       (u) => u.email.toLowerCase() === email.toLowerCase()
     );
     if (!target) {
-      throw new Error(`User ${email} not found — cannot add to Admin group`);
+      throw new Error(`User ${email} not found. Cannot add to Admin group`);
     }
 
     const response = await this.request.post(
@@ -1341,7 +1390,7 @@ export class OnyxApiClient {
   /**
    * Create (or update, via `existing_server_id`) an MCP server with its auth
    * configuration in a single call. Covers admin shared-key, per-user template,
-   * and OAuth-stub servers. Mirrors the frontend `upsertMCPServer` payload.
+   * and OAuth-stub servers. Uses the legacy server-creation API for fixture setup.
    * Returns the new server id.
    */
   async createMcpServerWithAuth(
@@ -1495,13 +1544,12 @@ export class OnyxApiClient {
 
   /**
    * Add the given tool ids to the default assistant (preserving existing ones).
-   * The PATCH endpoint expects the full replacement list, so we read-merge-write.
+   * Sends only the change, so parallel specs cannot overwrite each other.
    */
   async addToolsToDefaultAssistant(toolIds: number[]): Promise<void> {
-    const { tool_ids: current } = await this.getDefaultAssistantConfig();
-    const merged = Array.from(new Set([...current, ...toolIds]));
-    const response = await this.patch("/admin/default-assistant", {
-      tool_ids: merged,
+    const response = await this.patch("/admin/default-assistant/tools", {
+      tool_ids: toolIds,
+      enabled: true,
     });
     await this.handleResponse(
       response,
@@ -1960,6 +2008,24 @@ export class OnyxApiClient {
       `Failed to delete chat session ${chatId}`
     );
     this.log(`Deleted chat session: ${chatId}`);
+  }
+
+  /** Creates the worker user's empty Craft session through the real backend. */
+  async createCraftSession(name: string): Promise<string> {
+    const response = await this.post("/build/sessions", { name });
+    const session = await this.handleResponse<{ id: string }>(
+      response,
+      "Failed to create Craft session"
+    );
+    return session.id;
+  }
+
+  /** Removes the isolated Craft fixture session. */
+  async deleteCraftSession(sessionId: string): Promise<void> {
+    await this.handleResponseSoft(
+      await this.delete(`/build/sessions/${sessionId}`),
+      `Failed to delete Craft session ${sessionId}`
+    );
   }
 
   // === Project Methods ===

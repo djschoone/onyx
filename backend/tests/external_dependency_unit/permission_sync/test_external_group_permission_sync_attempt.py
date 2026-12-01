@@ -12,10 +12,11 @@ import pytest
 from sqlalchemy.orm import Session
 
 from ee.onyx.background.celery.tasks.external_group_syncing.tasks import (
-    _is_external_group_sync_due,
+    is_external_group_sync_due,
 )
 from onyx.configs.constants import DocumentSource
 from onyx.connectors.models import InputType
+from onyx.db.connector_edit_requests import request_retry_delay
 from onyx.db.enums import (
     AccessType,
     ConnectorCredentialPairStatus,
@@ -28,16 +29,19 @@ from onyx.db.models import (
     ExternalGroupPermissionSyncAttempt,
 )
 from onyx.db.permission_sync_attempt import (
+    PermissionSyncAttemptLostError,
     complete_external_group_sync_attempt,
     create_external_group_sync_attempt,
     get_external_group_sync_attempt,
     get_external_group_sync_retry_after,
     get_recent_external_group_sync_attempts_for_cc_pair,
-    group_sync_retry_delay,
     mark_external_group_sync_attempt_failed,
     mark_external_group_sync_attempt_in_progress,
 )
 from tests.external_dependency_unit.conftest import create_test_user
+from tests.external_dependency_unit.permission_sync.conftest import (
+    create_finished_external_group_sync_attempt,
+)
 
 
 def _create_test_connector_credential_pair(
@@ -252,7 +256,9 @@ class TestExternalGroupPermissionSyncAttempt:
         # Create multiple attempts for the cc_pair
         attempt_ids = []
         for _ in range(5):
-            attempt_id = create_external_group_sync_attempt(cc_pair.id, db_session)
+            attempt_id = create_finished_external_group_sync_attempt(
+                cc_pair.id, db_session
+            )
             attempt_ids.append(attempt_id)
 
         # Get recent attempts
@@ -434,17 +440,15 @@ class TestExternalGroupPermissionSyncAttempt:
         assert completed_attempt.total_group_memberships_synced == 1200
         assert completed_attempt.time_finished is not None
 
-    def test_complete_external_group_sync_attempt_can_be_called_multiple_times(
+    def test_complete_external_group_sync_attempt_rejects_second_call(
         self, db_session: Session
     ) -> None:
-        """Test that complete can be called multiple times if needed (accumulates correctly)."""
+        """A finished attempt is no longer IN_PROGRESS, so a second complete
+        (e.g. from a worker that lost the attempt) is rejected."""
         cc_pair = _create_test_connector_credential_pair(db_session)
         attempt_id = create_external_group_sync_attempt(cc_pair.id, db_session)
-
-        # Mark as in progress
         mark_external_group_sync_attempt_in_progress(attempt_id, db_session)
 
-        # Complete once
         first_complete = complete_external_group_sync_attempt(
             db_session=db_session,
             attempt_id=attempt_id,
@@ -453,30 +457,18 @@ class TestExternalGroupPermissionSyncAttempt:
             total_group_memberships_synced=600,
             errors_encountered=0,
         )
-
-        # Verify first completion
         assert first_complete.status == PermissionSyncStatus.SUCCESS
         assert first_complete.total_users_processed == 200
-        assert first_complete.total_groups_processed == 10
-        assert first_complete.total_group_memberships_synced == 600
-        assert first_complete.time_finished is not None
 
-        # Call complete again (simulating additional batch processing)
-        second_complete = complete_external_group_sync_attempt(
-            db_session=db_session,
-            attempt_id=attempt_id,
-            total_users_processed=300,
-            total_groups_processed=15,
-            total_group_memberships_synced=600,
-            errors_encountered=5,
-        )
-
-        # Should accumulate progress from both calls and update status
-        assert second_complete.status == PermissionSyncStatus.COMPLETED_WITH_ERRORS
-        assert second_complete.total_users_processed == 500
-        assert second_complete.total_groups_processed == 25
-        assert second_complete.total_group_memberships_synced == 1200
-        assert second_complete.time_finished is not None
+        with pytest.raises(PermissionSyncAttemptLostError):
+            complete_external_group_sync_attempt(
+                db_session=db_session,
+                attempt_id=attempt_id,
+                total_users_processed=300,
+                total_groups_processed=15,
+                total_group_memberships_synced=600,
+                errors_encountered=5,
+            )
 
     def test_global_vs_connector_specific_attempts(self, db_session: Session) -> None:
         """Test that global and connector-specific attempts are properly separated."""
@@ -486,8 +478,12 @@ class TestExternalGroupPermissionSyncAttempt:
         cc_pair = _create_test_connector_credential_pair(db_session)
 
         # Create connector-specific attempts
-        cc_attempt_1 = create_external_group_sync_attempt(cc_pair.id, db_session)
-        cc_attempt_2 = create_external_group_sync_attempt(cc_pair.id, db_session)
+        cc_attempt_1 = create_finished_external_group_sync_attempt(
+            cc_pair.id, db_session
+        )
+        cc_attempt_2 = create_finished_external_group_sync_attempt(
+            cc_pair.id, db_session
+        )
 
         # Create global attempts
         global_attempt_1 = create_external_group_sync_attempt(None, db_session)
@@ -576,7 +572,7 @@ class TestExternalGroupSyncBackoff:
         _add_finished_attempt(db_session, cc_pair.id, PermissionSyncStatus.FAILED, base)
         assert get_external_group_sync_retry_after(
             cc_pair.id, db_session
-        ) == base + group_sync_retry_delay(1)
+        ) == base + request_retry_delay(1)
 
         latest = base + timedelta(minutes=1)
         _add_finished_attempt(
@@ -584,8 +580,8 @@ class TestExternalGroupSyncBackoff:
         )
         assert get_external_group_sync_retry_after(
             cc_pair.id, db_session
-        ) == latest + group_sync_retry_delay(2)
-        assert group_sync_retry_delay(2) > group_sync_retry_delay(1)
+        ) == latest + request_retry_delay(2)
+        assert request_retry_delay(2) > request_retry_delay(1)
 
     def test_success_clears_backoff(self, db_session: Session) -> None:
         cc_pair = _create_test_connector_credential_pair(db_session)
@@ -605,7 +601,7 @@ class TestExternalGroupSyncBackoff:
         )
         cc_pair.access_type = AccessType.SYNC
         db_session.commit()
-        assert _is_external_group_sync_due(cc_pair)
+        assert is_external_group_sync_due(cc_pair)
 
         for status in (
             ConnectorCredentialPairStatus.PAUSED,
@@ -614,4 +610,4 @@ class TestExternalGroupSyncBackoff:
         ):
             cc_pair.status = status
             db_session.commit()
-            assert not _is_external_group_sync_due(cc_pair)
+            assert not is_external_group_sync_due(cc_pair)

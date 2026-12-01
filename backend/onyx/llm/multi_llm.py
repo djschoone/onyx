@@ -3,18 +3,15 @@ import json
 import math
 import os
 import time
-from collections.abc import Generator, Iterator
+from collections.abc import Generator, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from functools import lru_cache
-from typing import TYPE_CHECKING, Any, Union, cast
+from typing import TYPE_CHECKING, Any, Union, cast, get_type_hints
 
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue
 from readerwriterlock import rwlock
 
-from onyx.configs.app_configs import (
-    MOCK_LLM_RESPONSE,
-    SEND_USER_METADATA_TO_LLM_PROVIDER,
-)
+from onyx.configs.app_configs import SEND_USER_METADATA_TO_LLM_PROVIDER
 from onyx.configs.chat_configs import (
     LLM_FIRST_CHUNK_MAX_RETRIES,
     LLM_INVOKE_TIMEOUT_S,
@@ -30,12 +27,26 @@ from onyx.llm.api_surfaces import (
     LlmApiSurface,
     resolve_api_surface,
 )
-from onyx.llm.cancellation import isolated_context
+from onyx.llm.cancellation import (
+    AgentCancelled,
+    CancellationSignal,
+    cancellation_scope,
+    check_cancelled,
+    current_cancellation,
+    isolated_context,
+)
 from onyx.llm.constants import MODEL_PREFIX_TO_VENDOR, LlmProviderNames
 from onyx.llm.cost import compute_cost_cents
 from onyx.llm.custom_config_mapping import (
     UI_ONLY_CONFIG_KEYS,
     map_custom_config_to_model_kwargs,
+)
+from onyx.llm.exceptions import (
+    ClassifiedLLMError,
+    LLMContextLimitError,
+    LLMRateLimitError,
+    LLMTimeoutError,
+    litellm_exception_to_safe_error,
 )
 from onyx.llm.interfaces import LLM, GenerationContext, LLMConfig, LLMUserIdentity
 from onyx.llm.model_capabilities import (
@@ -46,7 +57,9 @@ from onyx.llm.model_capabilities import (
     anthropic_omits_sampling_params,
     anthropic_supports_thinking,
     anthropic_uses_adaptive_thinking,
+    find_model_obj,
     gemini_lowest_thinking_level_is_low,
+    get_model_map,
     is_true_openai_model,
     model_is_reasoning_model,
     openai_chat_tools_require_reasoning_none,
@@ -61,6 +74,7 @@ from onyx.llm.model_capabilities import (
 from onyx.llm.model_request import (
     ChatCompletionMessage,
     RequestFunctionCall,
+    merge_leading_system_messages,
     serialize_request,
     serialize_tools,
 )
@@ -86,18 +100,20 @@ from onyx.llm.models import (
     resolve_reasoning_effort,
 )
 from onyx.llm.prompt_cache.processor import process_with_prompt_cache
-from onyx.llm.request_context import get_llm_mock_response
-from onyx.llm.utils import build_litellm_passthrough_kwargs
+from onyx.llm.prompt_cache.providers.factory import get_provider_adapter
+from onyx.llm.utils import build_litellm_passthrough_kwargs, collect_credential_values
 from onyx.llm.well_known_providers.constants import VERTEX_LOCATION_KWARG
 from onyx.tracing.flows import LLMFlow
 from onyx.tracing.llm_utils import (
     llm_generation_span,
     record_llm_request_params,
     record_llm_response,
+    record_llm_routed_model,
     record_llm_span_output,
 )
-from onyx.utils.encryption import mask_env_value_for_logging, mask_string
+from onyx.utils.encryption import mask_env_value_for_logging
 from onyx.utils.logger import setup_logger
+from onyx.utils.redaction import scrub_sensitive_values
 
 # OpenAI reasoning effort mapping
 # Note: OpenAI API does not support "auto" - valid values are: none, minimal, low, medium, high, xhigh
@@ -256,18 +272,6 @@ def _retry_attempts(
     return attempts
 
 
-class LLMTimeoutError(Exception):
-    """
-    Exception raised when an LLM call times out.
-    """
-
-
-class LLMRateLimitError(Exception):
-    """
-    Exception raised when an LLM call is rate limited.
-    """
-
-
 class ProviderOperation(BaseModel):
     """Diagnostics for one provider call, including its retry attempts."""
 
@@ -280,6 +284,62 @@ def _event_with_request_params(
     return event.model_copy(
         update={"request_params": copy.deepcopy(operation.request_params)}
     )
+
+
+class _DeadlineCancellationSignal(CancellationSignal):
+    def __init__(self, parent: CancellationSignal, timeout: float) -> None:
+        super().__init__()
+        self.parent = parent
+        self.deadline = time.monotonic() + timeout
+
+    def check(self) -> None:
+        self.parent.check()
+        if time.monotonic() >= self.deadline:
+            raise LLMTimeoutError("Model generation exceeded its total timeout")
+        super().check()
+
+
+@contextmanager
+def _generation_scope(context: GenerationContext) -> Iterator[CancellationSignal]:
+    parent = context.cancellation or current_cancellation() or CancellationSignal()
+    if context.total_timeout_s is None:
+        with cancellation_scope(parent):
+            parent.check()
+            yield parent
+        return
+    signal = _DeadlineCancellationSignal(parent, context.total_timeout_s)
+    with (
+        parent.on_cancel(signal.cancel),
+        cancellation_scope(signal),
+    ):
+        parent.check()
+        yield signal
+
+
+@contextmanager
+def _provider_scope(
+    context: GenerationContext, llm: LLM
+) -> Iterator[CancellationSignal]:
+    from litellm.exceptions import ContextWindowExceededError, RateLimitError, Timeout
+    from openai import APIError
+
+    try:
+        with _generation_scope(context) as signal:
+            yield signal
+    except ContextWindowExceededError as error:
+        raise LLMContextLimitError("Model input exceeds its context limit") from error
+    except Timeout as error:
+        raise LLMTimeoutError(str(error)) from error
+    except RateLimitError as error:
+        raise LLMRateLimitError(str(error)) from error
+    except APIError as error:
+        # LiteLLM provider exceptions share the OpenAI SDK base class.
+        info = litellm_exception_to_safe_error(error, llm)
+        raise ClassifiedLLMError(
+            client_error_msg=info.message,
+            error_code=info.error_code,
+            is_retryable=info.is_retryable,
+        ) from error
 
 
 def _as_onyx_llm_error(error: Exception) -> Exception:
@@ -311,28 +371,31 @@ def _as_onyx_llm_error(error: Exception) -> Exception:
     return mapped
 
 
-def _consume_stream_until_deadline(stream: Any, deadline: float) -> list[Any]:
-    """Drain a litellm stream, capping total wall-clock time at ``deadline``.
+def _consume_stream_until_deadline[T](stream: Iterable[T], deadline: float) -> list[T]:
+    """Drain provider output within the invocation's remaining budget.
 
-    The socket read timeout only bounds the gap between packets, so keepalive
-    pings defeat it; this caps the whole call. On breach we raise — never close,
-    since litellm 1.93.0 exposes only async ``aclose`` — which frees the thread;
-    GC releases the connection.
-
-    The deadline is only checked between chunks, so a call can overshoot it by
-    up to one socket read timeout.
+    Socket read timeouts bound the gap between packets, so keepalive pings
+    can keep a call open indefinitely. Check the total deadline between chunks
+    as well; this check alone can overshoot by up to one socket read timeout.
     """
-    chunks: list[Any] = []
+    chunks: list[T] = []
     try:
-        for chunk in stream:
+        iterator = iter(stream)
+        while True:
+            check_cancelled()
+            try:
+                chunk = next(iterator)
+            except StopIteration:
+                check_cancelled()
+                break
+            check_cancelled()
             chunks.append(chunk)
             if time.monotonic() > deadline:
                 raise LLMTimeoutError("LLM streaming call exceeded its total timeout")
-    except LLMTimeoutError:
-        raise
-    except Exception as e:
+    except Exception as error:
+        check_cancelled()
         # The request itself succeeded, so _completion's mapping never saw this.
-        raise _as_onyx_llm_error(e)
+        raise _as_onyx_llm_error(error)
     return chunks
 
 
@@ -486,6 +549,83 @@ def _is_mistral_family_name(identity_names: list[str]) -> bool:
     )
 
 
+_JSON_SCHEMA_LITERAL_KEYS = frozenset({"const", "default", "enum", "examples"})
+
+
+def _convert_type_arrays(schema: JsonValue) -> None:
+    """Gemini takes one `type` per schema, so rewrite JSON Schema type arrays
+    (e.g. ["string", "null"]) as `nullable` plus a single type or `anyOf`."""
+    if isinstance(schema, list):
+        for item in schema:
+            _convert_type_arrays(item)
+        return
+    if not isinstance(schema, dict):
+        return
+    for key, value in schema.items():
+        if key == "properties" and isinstance(value, dict):
+            for property_schema in value.values():
+                _convert_type_arrays(property_schema)
+        elif key not in _JSON_SCHEMA_LITERAL_KEYS:
+            _convert_type_arrays(value)
+    type_value = schema.get("type")
+    if not isinstance(type_value, list):
+        return
+    types = [t for t in type_value if isinstance(t, str) and t != "null"]
+    if len(types) < len(type_value):
+        schema["nullable"] = True
+    if len(types) == 1:
+        schema["type"] = types[0]
+        return
+    del schema["type"]
+    if types and "anyOf" not in schema:
+        schema["anyOf"] = [{"type": t} for t in types]
+
+
+def _gemini_compatible_tools(
+    tools: list[dict[str, JsonValue]],
+) -> list[dict[str, JsonValue]]:
+    """Gemini parses function parameters as its OpenAPI Schema subset and
+    rejects other JSON Schema keywords (e.g. exclusiveMinimum) with a 400.
+    LiteLLM's native Gemini route normalizes them to that subset, but
+    OpenAI-compatible routes forward them as-is."""
+    from litellm.litellm_core_utils.prompt_templates.common_utils import (
+        DEFS_MAX_INLINED_BYTES,
+        unpack_defs,
+    )
+    from litellm.llms.vertex_ai.common_utils import (
+        add_object_type,
+        convert_anyof_null_to_nullable,
+        filter_schema_fields,
+        process_items,
+    )
+    from litellm.types.llms.vertex_ai import Schema
+
+    schema_fields = set(get_type_hints(Schema))
+    sanitized = copy.deepcopy(tools)
+    for tool in sanitized:
+        function = tool.get("function")
+        parameters = function.get("parameters") if isinstance(function, dict) else None
+        if isinstance(function, dict) and isinstance(parameters, dict):
+            original = copy.deepcopy(parameters)
+            try:
+                unpack_defs(
+                    parameters,
+                    parameters.pop("$defs", {}),
+                    max_inlined_bytes=DEFS_MAX_INLINED_BYTES,
+                )
+                _convert_type_arrays(parameters)
+                convert_anyof_null_to_nullable(parameters)
+                process_items(parameters)
+                add_object_type(parameters)
+                function["parameters"] = filter_schema_fields(parameters, schema_fields)
+            except (AttributeError, RecursionError, TypeError, ValueError) as e:
+                # Schemas the LiteLLM helpers cannot parse (e.g. boolean
+                # subschemas) go to the provider unchanged.
+                logger.warning("Could not convert tool schema for Gemini: %s", e)
+                function["parameters"] = original
+    return sanitized
+
+
 def _messages_contain_tool_content(messages: list[dict[str, Any]]) -> bool:
     """Check if any messages contain tool-related content blocks."""
     for msg in messages:
@@ -595,6 +735,9 @@ class LitellmLLM(LLM):
         reasoning_effort_user_default: ReasoningEffort | None = None,
         reasoning_effort_max: ReasoningEffort | None = None,
         supports_reasoning: bool = False,
+        supports_images: bool | None = None,
+        is_router: bool = False,
+        model_configuration_id: int | None = None,
     ):
         # No instance-level timeout: invoke() and stream() each take their own,
         # so an instance default would be a second source of truth.
@@ -602,13 +745,17 @@ class LitellmLLM(LLM):
 
         self._model_provider = model_provider
         self._model_version = model_name
+        self._is_router = is_router
+        self._model_configuration_id = model_configuration_id
         self._api_key = api_key
         self._deployment_name = deployment_name
         self._api_base = api_base
         self._api_version = api_version
         self._custom_llm_provider = custom_llm_provider
         self._max_input_tokens = max_input_tokens
-        self._custom_config = custom_config
+        self._custom_config = (
+            custom_config.copy() if custom_config is not None else None
+        )
         self._reasoning_effort_default = reasoning_effort_default
         self._reasoning_effort_user_default = reasoning_effort_user_default
         self._reasoning_effort_max = reasoning_effort_max
@@ -617,7 +764,7 @@ class LitellmLLM(LLM):
         self._api_surface = resolve_api_surface(model_provider, custom_config)
 
         # Create a dictionary for model-specific arguments if it's None
-        model_kwargs = model_kwargs or {}
+        model_kwargs = dict(model_kwargs or {})
 
         custom_config_mapping = map_custom_config_to_model_kwargs(
             model_provider=model_provider,
@@ -690,21 +837,38 @@ class LitellmLLM(LLM):
                 extra_body, model_kwargs.get("extra_body") or {}
             )
 
-        self._model_kwargs = model_kwargs
+        self._model_kwargs = copy.deepcopy(model_kwargs)
+        if supports_images is None:
+            model_map: dict[str, dict[str, Any]] = get_model_map()
+            identities: list[str] = resolve_model_identity_names(
+                model_name, deployment_name
+            )
+            known: list[dict[str, Any] | None] = [
+                find_model_obj(model_map, model_provider, name) for name in identities
+            ]
+            vision_values: list[bool | None] = [
+                entry.get("supports_vision") for entry in known if entry
+            ]
+            if any(value is not None for value in vision_values):
+                supports_images = any(vision_values)
+        self._supports_images = supports_images
 
-    def _safe_model_config(self) -> dict:
-        dump = self.config.model_dump()
-        dump["api_key"] = mask_string(dump.get("api_key") or "")
-        custom_config = dump.get("custom_config")
-        if isinstance(custom_config, dict):
-            # Mask sensitive values in custom_config
-            masked_config = {}
-            for k, v in custom_config.items():
-                masked_config[k] = mask_string(v) if v else v
-            dump["custom_config"] = masked_config
-        return dump
+    def _routed_model(self, response_model: str | None) -> str | None:
+        """Model a router served, when it differs from the configured name.
+        LiteLLM prefixes some responses with the provider (openrouter/x/y)."""
+        if not self._is_router or not response_model:
+            return None
+        model: str = response_model
+        for prefix in (self._model_provider, self._custom_llm_provider):
+            if (
+                prefix
+                and model.startswith(f"{prefix}/")
+                and model != self._model_version
+            ):
+                model = model[len(prefix) + 1 :]
+        return model if model != self._model_version else None
 
-    def _track_llm_cost(self, usage: Usage) -> None:
+    def _track_llm_cost(self, usage: Usage, routed_model: str | None = None) -> None:
         """
         Track LLM usage cost for Onyx-managed API keys.
 
@@ -733,7 +897,9 @@ class LitellmLLM(LLM):
             with get_session_with_current_tenant() as db_session:
                 input_cents, output_cents = compute_cost_cents(
                     model=self._model_version,
+                    served_model=routed_model,
                     provider=provider,
+                    model_configuration_id=self._model_configuration_id,
                     prompt_tokens=usage.prompt_tokens,
                     completion_tokens=usage.completion_tokens,
                     cache_read_tokens=usage.cache_read_input_tokens,
@@ -1223,6 +1389,13 @@ class LitellmLLM(LLM):
             if is_mistral_model:
                 messages = _fix_tool_user_message_ordering(messages)
 
+            if (
+                tools
+                and self._api_surface in OPENAI_COMPATIBLE_SURFACES
+                and any("gemini" in name.lower() for name in model_identity_names)
+            ):
+                tools = _gemini_compatible_tools(tools)
+
             # Only pass tool_choice when tools are present — some providers (e.g. Fireworks)
             # reject requests where tool_choice is explicitly null.
             if tools and tool_choice is not None:
@@ -1252,18 +1425,20 @@ class LitellmLLM(LLM):
                 return min(read_timeout_s, remaining)
 
             def _call_litellm(opts: dict[str, Any]) -> Any:
-                timeout = _attempt_timeout()
                 # Injection disabled means no env writer exists anywhere in
                 # the process, so skip the rwlock entirely. Built per attempt
                 # because the context manager is single-use.
                 env_ctx: AbstractContextManager[None] = (
-                    temporary_env_and_lock(self._env_only_custom_config)
+                    temporary_env_and_lock(
+                        self._env_only_custom_config, deadline=deadline
+                    )
                     if env_injection_enabled
                     else nullcontext()
                 )
                 with env_ctx:
+                    timeout = _attempt_timeout()
+                    check_cancelled()
                     return litellm.completion(
-                        mock_response=get_llm_mock_response() or MOCK_LLM_RESPONSE,
                         model=model,
                         base_url=self._api_base or None,
                         api_version=api_version,
@@ -1285,6 +1460,7 @@ class LitellmLLM(LLM):
             attempts = _retry_attempts(optional_kwargs, required_kwarg_keys)
 
             for i, opts in enumerate(attempts):
+                check_cancelled()
                 # Last write wins: sent_kwargs holds what the returning (or
                 # final failing) attempt sent, reasoning_effort the effective
                 # intent. One dict, two sinks, so they cannot drift.
@@ -1304,6 +1480,7 @@ class LitellmLLM(LLM):
                 try:
                     return _call_litellm(opts)
                 except BadRequestError as e:
+                    check_cancelled()
                     if (
                         _rejection_demands_reasoning_none(e)
                         and opts.get("reasoning_effort") != _OPENAI_REASONING_NONE
@@ -1337,7 +1514,18 @@ class LitellmLLM(LLM):
                     )
             raise RuntimeError("unreachable: retry ladder always returns or raises")
         except Exception as e:
+            check_cancelled()
             raise _as_onyx_llm_error(e)
+
+    def redact_error(self, text: str) -> str:
+        config = self.config
+        credentials = collect_credential_values(config.api_key, config.custom_config)
+        # custom_config can map a key to model_kwargs["api_key"] under a name
+        # that is_sensitive_custom_config_key does not match.
+        effective_key = self._model_kwargs.get("api_key")
+        if isinstance(effective_key, str):
+            credentials.append(effective_key)
+        return scrub_sensitive_values(text, credentials)
 
     @property
     def config(self) -> LLMConfig:
@@ -1350,11 +1538,13 @@ class LitellmLLM(LLM):
             api_version=self._api_version,
             deployment_name=self._deployment_name,
             custom_config=self._custom_config,
+            supports_images=self._supports_images,
             max_input_tokens=self._max_input_tokens,
             reasoning_effort_default=self._reasoning_effort_default,
             reasoning_effort_user_default=self._reasoning_effort_user_default,
             reasoning_effort_max=self._reasoning_effort_max,
             supports_reasoning=self._supports_reasoning,
+            model_configuration_id=self._model_configuration_id,
         )
 
     def _uses_isolated_client(self) -> bool:
@@ -1388,15 +1578,18 @@ class LitellmLLM(LLM):
         The caller owns the generation span. Use ``invoke`` for shared messages.
 
         Sends one plain request, so the socket read timeout is the whole budget.
-        The only exception is env injection of custom_config (self-hosted
-        default): the process-wide env lock must cover connection setup only,
-        not a whole inference, so we stream and reassemble. The deadline then
-        applies between chunks.
+        Calls that inject custom_config into the environment stream and reassemble
+        to release the write lock after connection setup. Other calls use a plain
+        request and hold a shared read lock when injection is enabled. The deadline
+        includes lock acquisition and applies between chunks for streamed calls.
         """
         from litellm import HTTPHandler
         from litellm import ModelResponse as LiteLLMModelResponse
 
-        from onyx.llm.model_response import from_litellm_model_response
+        from onyx.llm.model_response import (
+            from_litellm_model_response,
+            served_model_from_litellm_response,
+        )
 
         # HTTPHandler Threading & Connection Pool Notes:
         # =============================================
@@ -1436,7 +1629,7 @@ class LitellmLLM(LLM):
         # they will realize that their OpenAI handling is not threadsafe. Hope they will just fix it.
         deadline = time.monotonic() + total_timeout_s
         env_injection_enabled = _env_injection_enabled()
-        use_stream = env_injection_enabled
+        use_stream = env_injection_enabled and bool(self._env_only_custom_config)
         read_timeout = max(1, math.ceil(total_timeout_s))
 
         client = None
@@ -1477,14 +1670,31 @@ class LitellmLLM(LLM):
                         f"LLM {self.config.model_name} returned an empty stream"
                     )
                 response = cast(LiteLLMModelResponse, built)
+                # stream_chunk_builder reports the requested model; keep the served one
+                served_model: str | None = next(
+                    (
+                        m
+                        for m in (
+                            served_model_from_litellm_response(c.model_dump())
+                            for c in chunks
+                        )
+                        if m
+                    ),
+                    None,
+                )
+                if served_model:
+                    response.model = served_model
             else:
                 response = cast(LiteLLMModelResponse, raw_response)
 
             model_response = from_litellm_model_response(response)
 
+            routed_model: str | None = self._routed_model(model_response.model)
+            if routed_model:
+                record_llm_routed_model(routed_model)
             # Track LLM cost for Onyx-managed API keys
             if model_response.usage:
-                self._track_llm_cost(model_response.usage)
+                self._track_llm_cost(model_response.usage, routed_model)
 
             return model_response
         finally:
@@ -1560,13 +1770,15 @@ class LitellmLLM(LLM):
         #    - Shared pools can have connections corrupted by other threads
         #    - Per-request HTTPHandler eliminates cross-thread interference
         for attempt in range(max_attempts):
+            check_cancelled()
             client = None
             if self._uses_isolated_client():
                 client = HTTPHandler(timeout=stall_timeout_s)
 
             try:
+                # stream=True fixes the third-party return union to an iterator.
                 response = cast(
-                    LiteLLMCustomStreamWrapper,
+                    "LiteLLMCustomStreamWrapper",
                     self._completion(
                         prompt=prompt,
                         tools=tools,
@@ -1583,17 +1795,31 @@ class LitellmLLM(LLM):
                     ),
                 )
 
-                for chunk in response:
+                routed_model: str | None = None
+                iterator = iter(response)
+                while True:
+                    check_cancelled()
+                    try:
+                        chunk = next(iterator)
+                    except StopIteration:
+                        check_cancelled()
+                        break
+                    check_cancelled()
                     model_response = from_litellm_model_response_stream(chunk)
 
+                    chunk_routed: str | None = self._routed_model(model_response.model)
+                    if chunk_routed and chunk_routed != routed_model:
+                        routed_model = chunk_routed
+                        record_llm_routed_model(routed_model)
                     # Track LLM cost when usage info is available (typically in the last chunk)
                     if model_response.usage:
-                        self._track_llm_cost(model_response.usage)
+                        self._track_llm_cost(model_response.usage, routed_model)
 
                     yielded_any = True
                     yield model_response
                 return
             except retryable_exceptions as e:
+                check_cancelled()
                 if yielded_any or attempt >= max_attempts - 1:
                     raise _as_onyx_llm_error(e)
                 logger.warning(
@@ -1612,6 +1838,10 @@ class LitellmLLM(LLM):
     ) -> list[ChatCompletionMessage]:
         config = self.config
         messages, cacheable_prefix = serialize_request(request, config)
+        if not get_provider_adapter(config).caches_leading_system_messages_separately():
+            messages, cacheable_prefix = merge_leading_system_messages(
+                messages, cacheable_prefix
+            )
         if cacheable_prefix:
             messages, _ = process_with_prompt_cache(
                 llm_config=config,
@@ -1628,31 +1858,43 @@ class LitellmLLM(LLM):
         context = context or GenerationContext()
         messages = self._prepare_request(request)
         tools = serialize_tools(request.tools) or None
-        with llm_generation_span(
-            self,
-            context.flow or LLMFlow.UNTAGGED_INVOKE,
-            input_messages=messages,
-            tools=tools,
-            content_mode=context.content_mode,
-        ) as span:
+        with (
+            _provider_scope(context, self) as signal,
+            llm_generation_span(
+                self,
+                context.flow or LLMFlow.UNTAGGED_INVOKE,
+                input_messages=messages,
+                tools=tools,
+                content_mode=context.content_mode,
+            ) as span,
+        ):
             try:
+                signal.check()
                 response = self.invoke_raw(
                     messages,
                     tools=tools,
                     tool_choice=request.options.tool_choice,
                     structured_response_format=request.options.structured_response_format,
+                    total_timeout_s=context.total_timeout_s or LLM_INVOKE_TIMEOUT_S,
                     max_tokens=request.options.max_tokens,
                     reasoning_effort=request.options.reasoning_effort,
                     user_identity=context.user_identity,
-                    total_timeout_s=context.total_timeout_s or LLM_INVOKE_TIMEOUT_S,
                 )
-            except Exception as exc:
+                record_llm_response(span, response)
+                # A completed response survives its deadline, but explicit Stop wins.
+                if signal.cancelled:
+                    raise AgentCancelled()
+                return to_assistant_message(response, request)
+            except (Exception, AgentCancelled) as error:
                 span.set_error(
-                    {"message": f"{type(exc).__name__}: {exc}", "data": None}
+                    {
+                        "message": self.redact_error(
+                            f"{type(error).__name__}: {error}"
+                        ),
+                        "data": None,
+                    }
                 )
                 raise
-            record_llm_response(span, response)
-        return to_assistant_message(response, request)
 
     @isolated_context
     def stream(
@@ -1663,36 +1905,42 @@ class LitellmLLM(LLM):
         accumulator = MessageAccumulator(request.tools)
         messages = self._prepare_request(request)
         tools = serialize_tools(request.tools) or None
-        with llm_generation_span(
-            self,
-            context.flow or LLMFlow.UNTAGGED_STREAM,
-            input_messages=messages,
-            tools=tools,
-            content_mode=context.content_mode,
-        ) as span:
+        with (
+            _provider_scope(context, self) as signal,
+            llm_generation_span(
+                self,
+                context.flow or LLMFlow.UNTAGGED_STREAM,
+                input_messages=messages,
+                tools=tools,
+                content_mode=context.content_mode,
+            ) as span,
+        ):
             started = time.monotonic()
             first_action = False
             request_params_sent = False
-            yield GenerationStartEvent()
-            events = accumulator.consume(
-                iter(
-                    self.stream_raw(
-                        messages,
-                        tools=tools,
-                        tool_choice=request.options.tool_choice,
-                        structured_response_format=request.options.structured_response_format,
-                        max_tokens=request.options.max_tokens,
-                        reasoning_effort=request.options.reasoning_effort,
-                        user_identity=context.user_identity,
-                        stall_timeout_s=context.stall_timeout_s
-                        or LLM_SOCKET_READ_TIMEOUT,
-                        operation=operation,
-                    )
-                ),
-                request,
-            )
+            events = None
             try:
+                signal.check()
+                yield GenerationStartEvent()
+                events = accumulator.consume(
+                    iter(
+                        self.stream_raw(
+                            messages,
+                            tools=tools,
+                            tool_choice=request.options.tool_choice,
+                            max_tokens=request.options.max_tokens,
+                            reasoning_effort=request.options.reasoning_effort,
+                            user_identity=context.user_identity,
+                            operation=operation,
+                            stall_timeout_s=context.stall_timeout_s
+                            or LLM_SOCKET_READ_TIMEOUT,
+                            structured_response_format=request.options.structured_response_format,
+                        )
+                    ),
+                    request,
+                )
                 for event in events:
+                    signal.check()
                     if not first_action:
                         span.span_data.time_to_first_action_seconds = (
                             time.monotonic() - started
@@ -1702,6 +1950,7 @@ class LitellmLLM(LLM):
                         event = _event_with_request_params(event, operation)
                         request_params_sent = True
                     yield event
+                signal.check()
                 if not (
                     accumulator.message.text
                     or accumulator.message.thinking
@@ -1721,14 +1970,28 @@ class LitellmLLM(LLM):
                         if event.type == "done"
                         else event
                     )
-            except Exception as exc:
+            except (Exception, AgentCancelled) as error:
                 span.set_error(
-                    {"message": f"{type(exc).__name__}: {exc}", "data": None}
+                    {
+                        "message": self.redact_error(
+                            f"{type(error).__name__}: {error}"
+                        ),
+                        "data": None,
+                    }
                 )
-                accumulator.message.stop_reason = "error"
-                accumulator.message.error_message = "Generation failed"
+                accumulator.message.stop_reason = (
+                    "aborted" if isinstance(error, AgentCancelled) else "error"
+                )
+                accumulator.message.error_message = (
+                    "Generation cancelled"
+                    if isinstance(error, AgentCancelled)
+                    else "Generation failed"
+                )
                 yield _event_with_request_params(
                     GenerationErrorEvent(
+                        stop_reason="aborted"
+                        if isinstance(error, AgentCancelled)
+                        else "error",
                         error_message=accumulator.message.error_message,
                         usage=accumulator.message.usage.model_copy(deep=True)
                         if accumulator.message.usage
@@ -1742,7 +2005,8 @@ class LitellmLLM(LLM):
                 # Record partial content and usage on errors and GeneratorExit,
                 # not just clean completion. GeneratorExit is a BaseException,
                 # so it does not pass through the Exception handler above.
-                events.close()
+                if events is not None:
+                    events.close()
                 accumulator.finalize()
                 message = accumulator.message
                 record_llm_span_output(
@@ -1764,7 +2028,9 @@ class LitellmLLM(LLM):
 
 
 @contextmanager
-def temporary_env_and_lock(env_variables: dict[str, str]) -> Iterator[None]:
+def temporary_env_and_lock(
+    env_variables: dict[str, str], *, deadline: float | None = None
+) -> Iterator[None]:
     """
     Temporarily sets the environment variables to the given values while holding
     the exclusive write side of _env_rwlock, so no concurrent LLM call can
@@ -1774,21 +2040,24 @@ def temporary_env_and_lock(env_variables: dict[str, str]) -> Iterator[None]:
     concurrently with each other and only block while a writer has env vars
     injected.
     """
-    if not env_variables:
-        with _env_rwlock.gen_rlock():
+    lock = _env_rwlock.gen_wlock() if env_variables else _env_rwlock.gen_rlock()
+    timeout = -1 if deadline is None else max(0, deadline - time.monotonic())
+    if not lock.acquire(timeout=timeout):
+        raise LLMTimeoutError("LLM call timed out waiting for the environment lock")
+    try:
+        if not env_variables:
             yield
-        return
+            return
 
-    masked_env = {
-        key: mask_env_value_for_logging(key, value)
-        for key, value in env_variables.items()
-    }
-    logger.info(
-        "temporary_env_and_lock setting custom_config env var(s): %s",
-        masked_env,
-    )
-    start_time = time.monotonic()
-    with _env_rwlock.gen_wlock():
+        masked_env = {
+            key: mask_env_value_for_logging(key, value)
+            for key, value in env_variables.items()
+        }
+        logger.info(
+            "temporary_env_and_lock setting custom_config env var(s): %s",
+            masked_env,
+        )
+        start_time = time.monotonic()
         logger.debug("Acquired env write lock in temporary_env_and_lock")
         # Store original values (None if key didn't exist)
         original_values: dict[str, str | None] = {
@@ -1804,7 +2073,9 @@ def temporary_env_and_lock(env_variables: dict[str, str]) -> Iterator[None]:
                 else:
                     os.environ[key] = original_value  # Restore original value
 
-    logger.info(
-        "temporary_env_and_lock write section took %.3f seconds",
-        time.monotonic() - start_time,
-    )
+        logger.info(
+            "temporary_env_and_lock write section took %.3f seconds",
+            time.monotonic() - start_time,
+        )
+    finally:
+        lock.release()

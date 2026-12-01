@@ -7,7 +7,7 @@ from typing import cast
 
 from onyx.auth.schemas import AuthBackend
 from onyx.cache.interface import CacheBackendType
-from onyx.configs.constants import QueryHistoryType
+from onyx.configs.constants import FileStoreType, QueryHistoryType
 from onyx.document_index.opensearch.constants import OpenSearchAuthMethod
 from onyx.file_processing.enums import HtmlBasedConnectorTransformLinksStrategy
 from onyx.prompts.image_analysis import (
@@ -75,7 +75,7 @@ GENERATIVE_MODEL_ACCESS_CHECK_FREQ = int(
 # Controls whether users can use User Knowledge (personal documents) in assistants
 DISABLE_USER_KNOWLEDGE = os.environ.get("DISABLE_USER_KNOWLEDGE", "").lower() == "true"
 
-# Disables vector DB (Vespa/OpenSearch) entirely. When True, connectors and RAG search
+# Disables vector DB (OpenSearch) entirely. When True, connectors and RAG search
 # are disabled but core chat, tools, user file uploads, and Projects still work.
 DISABLE_VECTOR_DB = os.environ.get("DISABLE_VECTOR_DB", "").lower() == "true"
 
@@ -459,8 +459,12 @@ OPENSEARCH_VERIFY_CERTS = (
     os.environ.get("OPENSEARCH_VERIFY_CERTS", "").lower() == "true"
 )
 # CA bundle to verify the server cert against when OPENSEARCH_VERIFY_CERTS=true.
-# Falls back to the system trust store if unset.
+# If unset, uses SSL_CERT_FILE (set by the Helm chart's customCACerts) when that
+# file exists, else certifi's public roots. opensearch-py ignores SSL_CERT_FILE.
 OPENSEARCH_CA_CERTS: str | None = os.environ.get("OPENSEARCH_CA_CERTS") or None
+_ssl_cert_file: str | None = os.environ.get("SSL_CERT_FILE") or None
+if OPENSEARCH_CA_CERTS is None and _ssl_cert_file and os.path.exists(_ssl_cert_file):
+    OPENSEARCH_CA_CERTS = _ssl_cert_file
 # Client certificate + key for mutual TLS (OpenSearch authenticating us). Both
 # must be set together.
 OPENSEARCH_CLIENT_CERT: str | None = os.environ.get("OPENSEARCH_CLIENT_CERT") or None
@@ -542,36 +546,11 @@ OPENSEARCH_EXPLAIN_ENABLED = (
 # existing indices need reindexing after a change.
 OPENSEARCH_TEXT_ANALYZER = os.environ.get("OPENSEARCH_TEXT_ANALYZER") or "english"
 
-# This is the "base" config for now, the idea is that at least for our dev
-# environments we always want to be dual indexing into both OpenSearch and Vespa
-# to stress test the new codepaths. Only enable this if there is some instance
-# of OpenSearch running for the relevant Onyx instance.
-# NOTE: Now enabled on by default, unless the env indicates otherwise.
-ENABLE_OPENSEARCH_INDEXING_FOR_ONYX = (
-    os.environ.get("ENABLE_OPENSEARCH_INDEXING_FOR_ONYX", "true").lower() == "true"
-)
-# NOTE: This effectively does nothing anymore, admins can now toggle whether
-# retrieval is through OpenSearch. This value is only used as a final fallback
-# in case that doesn't work for whatever reason.
-# Given that the "base" config above is true, this enables whether we want to
-# retrieve from OpenSearch or Vespa. We want to be able to quickly toggle this
-# in the event we see issues with OpenSearch retrieval in our dev environments.
-ENABLE_OPENSEARCH_RETRIEVAL_FOR_ONYX = (
-    ENABLE_OPENSEARCH_INDEXING_FOR_ONYX
-    and os.environ.get("ENABLE_OPENSEARCH_RETRIEVAL_FOR_ONYX", "").lower() == "true"
-)
-DISABLE_OPENSEARCH_MIGRATION_TASK = (
-    os.environ.get("DISABLE_OPENSEARCH_MIGRATION_TASK", "").lower() == "true"
-)
-ONYX_DISABLE_VESPA = os.environ.get("ONYX_DISABLE_VESPA", "true").lower() == "true"
 # Whether we should check for and create an index if necessary every time we
 # instantiate an OpenSearchDocumentIndex on multitenant cloud. Defaults to True.
 VERIFY_CREATE_OPENSEARCH_INDEX_ON_INIT_MT = (
     os.environ.get("VERIFY_CREATE_OPENSEARCH_INDEX_ON_INIT_MT", "true").lower()
     == "true"
-)
-OPENSEARCH_MIGRATION_GET_VESPA_CHUNKS_PAGE_SIZE = int(
-    os.environ.get("OPENSEARCH_MIGRATION_GET_VESPA_CHUNKS_PAGE_SIZE") or 500
 )
 # Lifetime of a point-in-time used to scan an index consistently (reindex port).
 # Each search extends the lease; an idle PIT self-expires after this.
@@ -592,24 +571,21 @@ ONYX_SEARCH_UI_USES_OPENSEARCH_KEYWORD_SEARCH = (
     == "true"
 )
 
-VESPA_HOST = os.environ.get("VESPA_HOST") or "localhost"
-# NOTE: this is used if and only if the vespa config server is accessible via a
-# different host than the main vespa application
-VESPA_CONFIG_SERVER_HOST = os.environ.get("VESPA_CONFIG_SERVER_HOST") or VESPA_HOST
-VESPA_PORT = os.environ.get("VESPA_PORT") or "8081"
-VESPA_TENANT_PORT = os.environ.get("VESPA_TENANT_PORT") or "19071"
-# the number of times to try and connect to vespa on startup before giving up
-VESPA_NUM_ATTEMPTS_ON_STARTUP = int(os.environ.get("NUM_RETRIES_ON_STARTUP") or 10)
+# The number of times to try to connect to the document index on startup before
+# giving up.
+DOCUMENT_INDEX_NUM_ATTEMPTS_ON_STARTUP = int(
+    os.environ.get("NUM_RETRIES_ON_STARTUP") or 10
+)
 
-VESPA_CLOUD_URL = os.environ.get("VESPA_CLOUD_URL", "")
-
-VESPA_CLOUD_CERT_PATH = os.environ.get("VESPA_CLOUD_CERT_PATH")
-VESPA_CLOUD_KEY_PATH = os.environ.get("VESPA_CLOUD_KEY_PATH")
+# Seconds the API server waits on startup for the model server to load the
+# self-hosted embedding model, which includes a download if it is not cached.
+# Startup fails when the wait runs out. 0 disables the wait.
+LOCAL_EMBEDDING_MODEL_STARTUP_TIMEOUT = int(
+    os.environ.get("LOCAL_EMBEDDING_MODEL_STARTUP_TIMEOUT") or 1800
+)
 
 # Number of documents in a batch during indexing (further batching done by chunks before passing to bi-encoder)
 INDEX_BATCH_SIZE = int(os.environ.get("INDEX_BATCH_SIZE") or 16)
-
-MAX_DRIVE_WORKERS = int(os.environ.get("MAX_DRIVE_WORKERS", 4))
 
 # Below are intended to match the env variables names used by the official postgres docker image
 # https://hub.docker.com/_/postgres
@@ -937,6 +913,8 @@ if REDIS_SENTINEL_HOSTS and USE_REDIS_IAM_AUTH:
     )
 
 REDIS_AUTH_KEY_PREFIX = "fastapi_users_token:"
+# Per-user set of live session tokens, used to revoke all of a user's sessions.
+REDIS_USER_SESSIONS_KEY_PREFIX = "fastapi_users_user_sessions:"
 
 # Rate limiting for auth endpoints
 RATE_LIMIT_WINDOW_SECONDS: int | None = None
@@ -1188,8 +1166,10 @@ CELERY_WORKER_SCHEDULED_TASKS_CONCURRENCY = int(
     os.environ.get("CELERY_WORKER_SCHEDULED_TASKS_CONCURRENCY") or 4
 )
 
-# The maximum number of tasks that can be queued up to sync to Vespa in a single pass
-VESPA_SYNC_MAX_TASKS = 8192
+# The maximum number of tasks that can be queued up to sync to the document index
+# in a single pass. Connector deletion queues its per-document cleanup in batches
+# of this size, so the broker holds at most one batch per cc_pair.
+DOCUMENT_INDEX_SYNC_MAX_TASKS = 8192
 
 DB_YIELD_PER_DEFAULT = 64
 
@@ -1227,6 +1207,18 @@ WEB_CONNECTOR_OAUTH_TOKEN_URL = os.environ.get("WEB_CONNECTOR_OAUTH_TOKEN_URL")
 # the Chromium binary installed).
 OPEN_URL_PLAYWRIGHT_FALLBACK_ENABLED = (
     os.environ.get("OPEN_URL_PLAYWRIGHT_FALLBACK_ENABLED", "true").lower() == "true"
+)
+# The fallback browser runs inside the calling process. Onyx kills a browser when
+# its render passes the time limit, or when all fallback browsers in the process
+# together pass the memory limit (the largest goes). 0 turns off the memory limit.
+OPEN_URL_PLAYWRIGHT_TIMEOUT_SECONDS = max(
+    1, _non_negative_int_env("OPEN_URL_PLAYWRIGHT_TIMEOUT_SECONDS", 60)
+)
+OPEN_URL_PLAYWRIGHT_MAX_MEMORY_MB = _non_negative_int_env(
+    "OPEN_URL_PLAYWRIGHT_MAX_MEMORY_MB", 2048
+)
+OPEN_URL_PLAYWRIGHT_MAX_CONCURRENCY = max(
+    1, _non_negative_int_env("OPEN_URL_PLAYWRIGHT_MAX_CONCURRENCY", 3)
 )
 
 # Limits for the built-in open_url crawler. The body read stops at the larger
@@ -1497,6 +1489,8 @@ LEAVE_CONNECTOR_ACTIVE_ON_INITIALIZATION_FAILURE = (
 )
 
 DEFAULT_PRUNING_FREQ = 60 * 60 * 24 * 7  # 7 days
+# What the create form fills in for a new connector's schedule.
+DEFAULT_REFRESH_FREQ = 60 * 30  # 30 minutes
 
 ALLOW_SIMULTANEOUS_PRUNING = (
     os.environ.get("ALLOW_SIMULTANEOUS_PRUNING", "").lower() == "true"
@@ -1583,6 +1577,17 @@ INDEXING_EMBEDDING_MODEL_NUM_THREADS = int(
 # Documents exceeding this limit will surface a visible error rather than being silently dropped.
 # Default is 512MB worth of characters (536,870,912). Configurable via MAX_DOCUMENT_CHARS env var.
 MAX_DOCUMENT_CHARS = int(os.environ.get("MAX_DOCUMENT_CHARS") or 536_870_912)
+
+# When true, connectors replace the content of spreadsheets and other tabular
+# files (xlsx, Google Sheets, CSV, TSV) with a "<content-skipped>" placeholder
+# at fetch time, so each file indexes as its title only. The sheets are not
+# parsed, but the raw file is still downloaded and stored. Docprocessing applies
+# the same replacement to tabular sections that still reach it, e.g. in batches
+# staged before this was set. Bounds the embedding cost of large spreadsheets.
+# User uploads keep their content. Set it on docfetching and docprocessing.
+SKIP_SPREADSHEET_CONTENT = (
+    os.environ.get("SKIP_SPREADSHEET_CONTENT", "").lower() == "true"
+)
 
 # Max RSS (in MB) for a spawned indexing worker process. When exceeded, the
 # docfetching watchdog terminates the worker and fails the attempt with a clear
@@ -1697,15 +1702,6 @@ AVERAGE_SUMMARY_EMBEDDINGS = (
 
 MAX_TOKENS_FOR_FULL_INCLUSION = 4096
 
-# The intent was to have this be configurable per query, but I don't think any
-# codepath was actually configuring this, so for the migrated Vespa interface
-# we'll just use the default value, but also have it be configurable by env var.
-RECENCY_BIAS_MULTIPLIER = float(os.environ.get("RECENCY_BIAS_MULTIPLIER") or 1.0)
-
-# Should match the rerank-count value set in
-# backend/onyx/document_index/vespa/app_config/schemas/danswer_chunk.sd.jinja.
-RERANK_COUNT = int(os.environ.get("RERANK_COUNT") or 1000)
-
 # Flat per-image cost (cents) when litellm has no price for an image model.
 # Clamped to >= 0 so a misconfigured negative can't credit usage.
 DEFAULT_IMAGE_COST_CENTS = max(
@@ -1769,6 +1765,11 @@ MCP_TOOL_CALL_TIMEOUT_SECONDS = int(
 # Miscellaneous
 #####
 JOB_TIMEOUT = int(os.environ.get("JOB_TIMEOUT_SECONDS") or 60 * 60 * 6)  # default 6h
+# Group sync only: a full group sync of a large source can take longer than
+# other jobs. A doc permission sync has no time limit.
+PERMISSION_SYNC_TIMEOUT = int(
+    os.environ.get("PERMISSION_SYNC_TIMEOUT_SECONDS") or JOB_TIMEOUT
+)
 # Logs Onyx only model interactions like prompts, responses, messages etc.
 LOG_ONYX_MODEL_INTERACTIONS = (
     os.environ.get("LOG_ONYX_MODEL_INTERACTIONS", "").lower() == "true"
@@ -1784,11 +1785,6 @@ PROMPT_CACHE_CHAT_HISTORY = (
 # gateway. Off by default.
 ENABLE_AZURE_IMAGE_CAP = os.environ.get("ENABLE_AZURE_IMAGE_CAP", "").lower() == "true"
 
-# If set to `true` will enable additional logs about Vespa query performance
-# (time spent on finding the right docs + time spent fetching summaries from disk)
-LOG_VESPA_TIMING_INFORMATION = (
-    os.environ.get("LOG_VESPA_TIMING_INFORMATION", "").lower() == "true"
-)
 LOG_ENDPOINT_LATENCY = os.environ.get("LOG_ENDPOINT_LATENCY", "").lower() == "true"
 LOG_POSTGRES_LATENCY = os.environ.get("LOG_POSTGRES_LATENCY", "").lower() == "true"
 LOG_POSTGRES_CONN_COUNTS = (
@@ -1858,22 +1854,6 @@ CUSTOM_ANSWER_VALIDITY_CONDITIONS = json.loads(
     os.environ.get("CUSTOM_ANSWER_VALIDITY_CONDITIONS", "[]")
 )
 
-VESPA_REQUEST_TIMEOUT = int(os.environ.get("VESPA_REQUEST_TIMEOUT") or "15")
-# This is the timeout for the client side of the Vespa migration task. When
-# exceeded, an exception is raised in our code. This value should be higher than
-# VESPA_MIGRATION_SERVER_SIDE_REQUEST_TIMEOUT.
-VESPA_MIGRATION_REQUEST_TIMEOUT_S = int(
-    os.environ.get("VESPA_MIGRATION_REQUEST_TIMEOUT_S") or "120"
-)
-# This is the timeout Vespa uses on the server side to know when to wrap up its
-# traversal and try to report partial results. This differs from the client
-# timeout above which raises an exception in our code when exceeded. This
-# timeout allows Vespa to return gracefully. This value should be lower than
-# VESPA_MIGRATION_REQUEST_TIMEOUT_S. Formatted as <number of seconds>s.
-VESPA_MIGRATION_SERVER_SIDE_REQUEST_TIMEOUT = os.environ.get(
-    "VESPA_MIGRATION_SERVER_SIDE_REQUEST_TIMEOUT", "110s"
-)
-
 SYSTEM_RECURSION_LIMIT = int(os.environ.get("SYSTEM_RECURSION_LIMIT") or "1000")
 
 # Size of the api-server anyio threadpool that runs sync endpoints, including the
@@ -1905,17 +1885,6 @@ AUTO_LLM_CONFIG_URL = os.environ.get(
 )
 
 #####
-# Enterprise Edition Configs
-#####
-# NOTE: this should only be enabled if you have purchased an enterprise license.
-# if you're interested in an enterprise license, please reach out to us at
-# founders@onyx.app OR message Chris Weaver or Yuhong Sun in the Onyx
-# Discord community https://discord.gg/4NA5SbzrWb
-ENTERPRISE_EDITION_ENABLED = (
-    os.environ.get("ENABLE_PAID_ENTERPRISE_EDITION_FEATURES", "").lower() == "true"
-)
-
-#####
 # Image Generation Configuration (DEPRECATED)
 # These environment variables will be deprecated soon.
 # To configure image generation, please visit the Image Generation page in the Admin Panel.
@@ -1929,9 +1898,6 @@ AZURE_IMAGE_DEPLOYMENT_NAME = os.environ.get("AZURE_IMAGE_DEPLOYMENT_NAME")
 # configurable image model
 IMAGE_MODEL_NAME = os.environ.get("IMAGE_MODEL_NAME", "gpt-image-2.5-flare")
 IMAGE_MODEL_PROVIDER = os.environ.get("IMAGE_MODEL_PROVIDER", "openai")
-
-# Use managed Vespa (Vespa Cloud). If set, must also set VESPA_CLOUD_URL, VESPA_CLOUD_CERT_PATH and VESPA_CLOUD_KEY_PATH
-MANAGED_VESPA = os.environ.get("MANAGED_VESPA", "").lower() == "true"
 
 ENABLE_EMAIL_INVITES = os.environ.get("ENABLE_EMAIL_INVITES", "").lower() == "true"
 
@@ -2044,11 +2010,19 @@ SIGNUP_RATE_LIMIT_ENABLED = (
 
 MOCK_CONNECTOR_FILE_PATH = os.environ.get("MOCK_CONNECTOR_FILE_PATH")
 
-# Set to true to mock LLM responses for testing purposes
-MOCK_LLM_RESPONSE = os.environ.get("MOCK_LLM_RESPONSE") or None
-
 
 DEFAULT_IMAGE_ANALYSIS_MAX_SIZE_MB = 20
+
+# Global limit on indexing embedding requests (see embedding_rate_limit.py).
+# The window is stored in Redis, one entry per request, so the request count
+# is capped. Gemini Embedding 2 on Vertex allows 60,000 requests per minute.
+DEFAULT_EMBEDDING_RATE_LIMIT_PERIOD_SECONDS = 60
+# How long one indexing embedding request may wait for the rate limit or a
+# provider's rate limit before its batch fails. Cloud workers are shared by all
+# tenants, so they give up quickly.
+EMBEDDING_RATE_LIMIT_MAX_WAIT_SECONDS = 60 if MULTI_TENANT else 6 * 60 * 60
+MAX_EMBEDDING_RATE_LIMIT_REQUESTS = 100_000
+MAX_EMBEDDING_RATE_LIMIT_PERIOD_SECONDS = 24 * 60 * 60
 
 # Number of pre-provisioned tenants to maintain
 TARGET_AVAILABLE_TENANTS = int(os.environ.get("TARGET_AVAILABLE_TENANTS", "5"))
@@ -2060,6 +2034,21 @@ TARGET_AVAILABLE_TENANTS = int(os.environ.get("TARGET_AVAILABLE_TENANTS", "5"))
 # cannot cause real tenants to be skipped. Default off.
 ENABLE_TENANT_WORK_GATING = (
     os.environ.get("ENABLE_TENANT_WORK_GATING", "").lower() == "true"
+)
+
+# Master switch for query-time cc-pair access filtering. Controls the `enabled`
+# axis only: True puts the filter in shadow mode (search keeps the old ACL
+# filter and logs where the cc-pair filter disagrees). The `enforce` axis is
+# cache-only (Redis, or the Postgres cache) with a hard-coded default of False.
+ENABLE_CC_PAIR_ACCESS_FILTER = (
+    os.environ.get("ENABLE_CC_PAIR_ACCESS_FILTER", "").lower() == "true"
+)
+
+# Turns on behavior that needs the connector checks UI (today: the first index
+# attempt waits for required capability checks). Enable together with
+# NEXT_PUBLIC_CONNECTOR_CHECKS_CARD_ENABLED.
+CONNECTOR_CHECKS_ENABLED = (
+    os.environ.get("CONNECTOR_CHECKS_ENABLED", "").lower() == "true"
 )
 
 # Membership TTL for the `active_tenants` sorted set. Members older than this
@@ -2114,7 +2103,7 @@ S3_VERIFY_SSL = os.environ.get("S3_VERIFY_SSL", "").lower() == "true"
 S3_AWS_ACCESS_KEY_ID = os.environ.get("S3_AWS_ACCESS_KEY_ID")
 S3_AWS_SECRET_ACCESS_KEY = os.environ.get("S3_AWS_SECRET_ACCESS_KEY")
 
-# Well-known MinIO default; deployments left on it expose all stored files.
+# Well-known default of the bundled object store. Deployments left on it expose all stored files.
 DEFAULT_OBJECT_STORAGE_CREDENTIAL = "minioadmin"
 
 
@@ -2123,7 +2112,7 @@ def _uses_default_object_storage_credentials(
     access_key: str | None,
     secret_key: str | None,
 ) -> bool:
-    # Only for self-hosted MinIO (has an endpoint URL); real AWS S3 has none.
+    # Only for a self-hosted object store, which has an endpoint URL. Real AWS S3 has none.
     if not s3_endpoint_url:
         return False
     return DEFAULT_OBJECT_STORAGE_CREDENTIAL in (access_key, secret_key)
@@ -2134,15 +2123,60 @@ if _uses_default_object_storage_credentials(
 ):
     logger.warning(
         "Object storage is using the well-known default 'minioadmin' credentials. "
-        "Anyone who can reach the MinIO/S3 endpoint can read or modify stored files "
+        "Anyone who can reach the S3 endpoint can read or modify stored files "
         "(uploaded documents, file-store objects). Set S3_AWS_ACCESS_KEY_ID / "
-        "S3_AWS_SECRET_ACCESS_KEY (and MINIO_ROOT_USER / MINIO_ROOT_PASSWORD) to "
-        "strong, unique values before deploying to production."
+        "S3_AWS_SECRET_ACCESS_KEY to strong, unique values before deploying to "
+        "production."
     )
 
 # Should we force S3 local checksumming
 S3_GENERATE_LOCAL_CHECKSUM = (
     os.environ.get("S3_GENERATE_LOCAL_CHECKSUM", "").lower() == "true"
+)
+
+# The bundled MinIO that releases before the object store wrote to. A hand-run
+# upgrade keeps this endpoint in .env, so the files stay in MinIO.
+BUNDLED_LEGACY_MINIO_ENDPOINT_URL = "http://minio:9000"
+
+
+def _runs_on_legacy_minio(file_store_backend: str, s3_endpoint_url: str | None) -> bool:
+    return (
+        file_store_backend == FileStoreType.S3
+        and (s3_endpoint_url or "").rstrip("/") == BUNDLED_LEGACY_MINIO_ENDPOINT_URL
+    )
+
+
+# Fires in every process that imports this module, so object-store-copy shows it too.
+if _runs_on_legacy_minio(FILE_STORE_BACKEND, S3_ENDPOINT_URL):
+    logger.warning(
+        "Files are still stored in the legacy MinIO service, which a later "
+        "release removes. Set S3_ENDPOINT_URL=http://object-store:8333 and "
+        "S3_LEGACY_ENDPOINT_URL=%s in .env and run `docker compose up -d`, "
+        "or run `onyx-cli deploy upgrade`.",
+        BUNDLED_LEGACY_MINIO_ENDPOINT_URL,
+    )
+
+# The MinIO store earlier releases wrote to. While set, writes and deletes reach
+# both stores and reads that miss fall back to it. The same endpoint as
+# S3_ENDPOINT_URL (an upgrade that kept its old settings) leaves nothing to fall back to.
+_legacy_endpoint_url = os.environ.get("S3_LEGACY_ENDPOINT_URL") or None
+S3_LEGACY_ENDPOINT_URL = (
+    _legacy_endpoint_url if _legacy_endpoint_url != S3_ENDPOINT_URL else None
+)
+S3_LEGACY_AWS_ACCESS_KEY_ID = (
+    os.environ.get("S3_LEGACY_AWS_ACCESS_KEY_ID") or S3_AWS_ACCESS_KEY_ID
+)
+S3_LEGACY_AWS_SECRET_ACCESS_KEY = (
+    os.environ.get("S3_LEGACY_AWS_SECRET_ACCESS_KEY") or S3_AWS_SECRET_ACCESS_KEY
+)
+# The legacy copy stops once a pass copies nothing and this long has passed,
+# so writes from app pods still on the old release are picked up too.
+LEGACY_COPY_SETTLE_SECONDS = int(os.environ.get("LEGACY_COPY_SETTLE_SECONDS") or 600)
+LEGACY_COPY_WORKERS = int(os.environ.get("LEGACY_COPY_WORKERS") or 16)
+# A multi-tenant dev checkout keeps its file records in tenant schemas, which
+# the copy does not read, so `ods object-store migrate` copies every object.
+LEGACY_COPY_ALL_OBJECTS = (
+    os.environ.get("LEGACY_COPY_ALL_OBJECTS", "").lower() == "true"
 )
 
 # GCS (Google Cloud Storage) Configuration
@@ -2173,10 +2207,6 @@ AZURE_STORAGE_CONNECTION_STRING = (
     os.environ.get("AZURE_STORAGE_CONNECTION_STRING") or None
 )
 AZURE_STORAGE_ACCOUNT_KEY = os.environ.get("AZURE_STORAGE_ACCOUNT_KEY") or None
-
-# Forcing Vespa Language
-# English: en, German:de, etc. See: https://docs.vespa.ai/en/linguistics.html
-VESPA_LANGUAGE_OVERRIDE = os.environ.get("VESPA_LANGUAGE_OVERRIDE")
 
 
 #####

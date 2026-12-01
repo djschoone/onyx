@@ -133,19 +133,35 @@ jobs:
           docker-token: ${{ env.DOCKER_TOKEN }}
 
       # Everything a shipped image holds outside its lockfiles: the pinned
-      # runtime base for web and model-server, the backend's os stage built
-      # here. All three are scanned before the step fails, so one run shows
+      # runtime base for web and model-server, the backend's and the sandbox's
+      # os stage built here. All four are scanned before the step fails, so one run shows
       # every blocker, and --strict keeps an empty scan from passing.
       - name: Run base image audit
         run: |
           status=0
-          for component in web model-server backend; do
-            image="$(.github/scripts/base-image-ref.sh "${component}")"
+          for component in web model-server backend sandbox; do
+            image="$(.github/scripts/base-image-ref.sh "${component}" --report)"
             uv run --no-sync ods audit image "${image}" --fail-on=critical --strict --format=sarif,text > "image-audit-${component}.sarif" || status=1
+            if [ "${component}" = sandbox ]; then
+              bash .github/scripts/audit-sandbox-browser.sh "${image}" || status=1
+            fi
             if [ ! -s "image-audit-${component}.sarif" ]; then
               # $schema is a literal SARIF key, not a shell variable.
               # shellcheck disable=SC2016
               echo '{"$schema":"https://json.schemastore.org/sarif-2.1.0.json","version":"2.1.0","runs":[]}' > "image-audit-${component}.sarif"
+            fi
+            # A stage built here is named "name:tag" with no registry path, which
+            # the Security tab reads as a URI scheme and rejects; point its
+            # findings at the Dockerfile the stage comes from.
+            case "${component}" in
+              backend) dockerfile=backend/Dockerfile ;;
+              sandbox) dockerfile=backend/onyx/server/features/build/sandbox/image/Dockerfile ;;
+              *) dockerfile="" ;;
+            esac
+            if [ -n "${dockerfile}" ]; then
+              jq --arg uri "${dockerfile}" '(.runs[]?.results[]?.locations[]?.physicalLocation.artifactLocation.uri) |= $uri' \
+                "image-audit-${component}.sarif" > "image-audit-${component}.sarif.tmp"
+              mv "image-audit-${component}.sarif.tmp" "image-audit-${component}.sarif"
             fi
           done
           exit "${status}"
@@ -154,6 +170,8 @@ jobs:
       # authoritative for main; test runs upload against their own ref. Release
       # tags sit on older commits, so they gate without uploading.
       - name: Upload the web image audit to the GitHub Security tab
+        id: upload-web
+        continue-on-error: true # reporting never blocks a release; the gate's verdict is the step above
         if: >-
           always() &&
           ((env.EDGE_TAG == 'true' && needs.determine-builds.outputs.is-test-run != 'true') ||
@@ -166,6 +184,8 @@ jobs:
           sha: ${{ github.sha }}
 
       - name: Upload the model-server image audit to the GitHub Security tab
+        id: upload-model-server
+        continue-on-error: true # reporting never blocks a release; the gate's verdict is the step above
         if: >-
           always() &&
           ((env.EDGE_TAG == 'true' && needs.determine-builds.outputs.is-test-run != 'true') ||
@@ -178,6 +198,8 @@ jobs:
           sha: ${{ github.sha }}
 
       - name: Upload the backend image audit to the GitHub Security tab
+        id: upload-backend
+        continue-on-error: true # reporting never blocks a release; the gate's verdict is the step above
         if: >-
           always() &&
           ((env.EDGE_TAG == 'true' && needs.determine-builds.outputs.is-test-run != 'true') ||
@@ -188,6 +210,38 @@ jobs:
           category: image-audit-backend
           ref: ${{ needs.determine-builds.outputs.is-test-run == 'true' && github.ref || 'refs/heads/main' }}
           sha: ${{ github.sha }}
+
+      - name: Upload the sandbox image audit to the GitHub Security tab
+        id: upload-sandbox
+        continue-on-error: true # reporting never blocks a release; the gate's verdict is the step above
+        if: >-
+          always() &&
+          ((env.EDGE_TAG == 'true' && needs.determine-builds.outputs.is-test-run != 'true') ||
+           needs.determine-builds.outputs.is-test-run == 'true')
+        uses: github/codeql-action/upload-sarif@ba454b8ab46733eb6145342877cd148270bb77ab
+        with:
+          sarif_file: image-audit-sandbox.sarif
+          category: image-audit-sandbox
+          ref: ${{ needs.determine-builds.outputs.is-test-run == 'true' && github.ref || 'refs/heads/main' }}
+          sha: ${{ github.sha }}
+
+      # A rejected upload leaves the Security tab stale without failing the
+      # job, so it is called out where the run is read.
+      - name: Report failed uploads
+        if: always() && (steps.upload-web.outcome == 'failure' || steps.upload-model-server.outcome == 'failure' || steps.upload-backend.outcome == 'failure' || steps.upload-sandbox.outcome == 'failure')
+        env:
+          WEB: ${{ steps.upload-web.outcome }}
+          MODEL_SERVER: ${{ steps.upload-model-server.outcome }}
+          BACKEND: ${{ steps.upload-backend.outcome }}
+          SANDBOX: ${{ steps.upload-sandbox.outcome }}
+        run: |
+          failed=""
+          [ "${WEB}" = failure ] && failed="${failed} web"
+          [ "${MODEL_SERVER}" = failure ] && failed="${failed} model-server"
+          [ "${BACKEND}" = failure ] && failed="${failed} backend"
+          [ "${SANDBOX}" = failure ] && failed="${failed} sandbox"
+          echo "::warning::The Security tab upload failed for:${failed}. The tab is stale until the next nightly upload succeeds."
+          echo "Security tab upload failed for:${failed}" >> "${GITHUB_STEP_SUMMARY}"
 
   # Validate that a pushed release tag is versioned correctly, via
   # `ods release --check`. A cloud tag must be the tag `ods release cloud`
@@ -1781,15 +1835,13 @@ jobs:
           outputs: type=image,name=${{ needs.determine-builds.outputs.is-test-run == 'true' && env.RUNS_ON_ECR_CACHE || env.REGISTRY_IMAGE }},push-by-digest=true,name-canonical=true,push=true
           no-cache: ${{ vars.DOCKER_NO_CACHE == 'true' }}
 
-  # The sandbox builds do not wait on the audit gate, so its public tag does.
   merge-sandbox:
     needs:
       - determine-builds
-      - audit-gate
       - prepare-sandbox
       - build-sandbox-amd64
       - build-sandbox-arm64
-    if: always() && needs.audit-gate.result == 'success' && needs.prepare-sandbox.result == 'success' && (needs.prepare-sandbox.outputs.context-exists == 'true' || (needs.build-sandbox-amd64.result == 'success' && needs.build-sandbox-arm64.result == 'success'))
+    if: always() && needs.prepare-sandbox.result == 'success' && (needs.prepare-sandbox.outputs.context-exists == 'true' || (needs.build-sandbox-amd64.result == 'success' && needs.build-sandbox-arm64.result == 'success'))
     runs-on:
       - runs-on
       - runner=2cpu-linux-x64
@@ -1957,6 +2009,20 @@ jobs:
             -f event_type=new-cloud-image \
             -F "client_payload[version]=${VERSION}"
 
+  # Production docs follow the latest stable release (see docs-publish.yml).
+  publish-docs:
+    needs: determine-builds
+    if: >-
+      needs.determine-builds.outputs.is-latest == 'true'
+      && needs.determine-builds.outputs.is-test-run != 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/docs-publish.yml
+    with:
+      tag: ${{ github.ref_name }}
+    # Environment secrets reach a reusable workflow only when the caller passes them.
+    secrets: inherit # zizmor: ignore[secrets-inherit] docs-publish.yml reads only its release-environment secrets
+
   # A failed audit usually means a new advisory, so the CVE Alerts run opens
   # its tracking issue, fix PR, and Slack post. Every release tag also gets a
   # run once its images are published, since a release branch has no schedule
@@ -1969,7 +2035,7 @@ jobs:
     runs-on: ubuntu-slim
     timeout-minutes: 5
     permissions:
-      actions: write # dispatch cve-alerts.yml
+      actions: write # dispatch cve-alerts.yml and update-sandbox-browser.yml
       contents: read # look up the release branch
     steps:
       # A release tag's findings live on its release branch, so the run scans
@@ -1987,6 +2053,16 @@ jobs:
             ref="release/v${BASH_REMATCH[1]}"
           fi
           gh workflow run cve-alerts.yml --repo "${REPO}" --ref "${ref}" -f "source-run=${SERVER_URL}/${REPO}/actions/runs/${RUN_ID}"
+
+      # The gate result does not say why it failed, and a stale sandbox Chrome
+      # leaves no finding for CVE Alerts, so every failure also runs the browser
+      # update. It does nothing when the pin is current.
+      - name: Dispatch the sandbox browser update
+        if: ${{ !cancelled() && needs.audit-gate.result == 'failure' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: gh workflow run update-sandbox-browser.yml --repo "${REPO}" --ref main
 
   notify-slack-on-failure:
     needs:

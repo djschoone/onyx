@@ -34,22 +34,25 @@ docker compose -p danswer-stack \
 - GPU on inference + indexing model servers
 - Resource / pids limits
 - External volumes: `danswer-stack_db_volume`, minio, redis, model caches, logs
+- Named volume `danswer-stack_object_store_data` for the v5 SeaweedFS store
 - Persistent Redis + `maxmemory 1536mb` LRU (upstream default is ephemeral)
-- No published ports for postgres / redis / minio
+- No published ports for postgres / redis / minio / object-store
 - Nginx on host **3000** only
 - Auth / secrets stay in `.env` (old compose defaulted `AUTH_TYPE=disabled` — keep that in `.env` if needed)
 
 ## Required `.env` checks before v4.3 up
 
 ```bash
-grep -E '^(IMAGE_TAG|AUTH_TYPE|COMPOSE_PROFILES|FILE_STORE_BACKEND|OPENSEARCH_ADMIN_PASSWORD|WEB_DOMAIN)=' .env
+grep -E '^(IMAGE_TAG|AUTH_TYPE|COMPOSE_PROFILES|FILE_STORE_BACKEND|OPENSEARCH_ADMIN_PASSWORD|WEB_DOMAIN|S3_ENDPOINT_URL|S3_LEGACY_ENDPOINT_URL|MCP_SERVER_ENABLED)=' .env
 ```
 
 Expect at least:
 
-- `IMAGE_TAG=dmedia-osticket-v4.3.9` (or similar fixed tag)
-- `COMPOSE_PROFILES=s3-filestore` (MinIO is profile-gated in v4.3)
+- `IMAGE_TAG=dmedia-osticket-v5.1.4` (or the fixed tag for the branch you deploy)
+- `COMPOSE_PROFILES=s3-filestore` (MinIO and `object-store` are profile-gated)
 - `FILE_STORE_BACKEND=s3`
+- From v5: `S3_ENDPOINT_URL=http://object-store:8333` and `S3_LEGACY_ENDPOINT_URL=http://minio:9000`
+- `MCP_SERVER_ENABLED=false` unless Onyx's own MCP server is wanted
 - Strong `OPENSEARCH_ADMIN_PASSWORD`
 - `AUTH_TYPE` as you use in prod (often `disabled` or `basic`)
 

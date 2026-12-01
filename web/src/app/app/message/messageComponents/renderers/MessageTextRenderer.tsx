@@ -16,7 +16,10 @@ import {
   PacketType,
   StopReason,
 } from "../../../services/streamingModels";
-import { MessageRenderer, FullChatState } from "../interfaces";
+import {
+  MessageRenderer,
+  FullChatState,
+} from "@/app/app/message/messageComponents/types";
 import { isFinalAnswerComplete } from "../../../services/packetUtils";
 import { processContent, ScrollableTable } from "../markdownUtils";
 import { BlinkingBar } from "../../BlinkingBar";
@@ -26,6 +29,10 @@ import {
   MemoizedParagraph,
 } from "@/app/app/message/MemoizedTextComponents";
 import { extractCodeText } from "@/app/app/message/codeUtils";
+import {
+  createCitationResolver,
+  tableToCopyContent,
+} from "@/app/app/message/tableCopyUtils";
 import { CodeBlock } from "@/app/app/message/CodeBlock";
 import { InMessageImage } from "@/app/app/components/files/images/InMessageImage";
 import { extractChatImageFileId } from "@/app/app/components/files/images/utils";
@@ -404,8 +411,23 @@ export const MessageTextRenderer: MessageRenderer<
           {children}
         </li>
       ),
-      table: ({ className, children, ...rest }) => (
-        <ScrollableTable className={className} {...rest}>
+      table: ({ node, className, children, ...rest }) => (
+        <ScrollableTable
+          className={className}
+          getCopyContent={
+            node
+              ? () =>
+                  tableToCopyContent(
+                    node,
+                    createCitationResolver(
+                      stateRef.current?.docs,
+                      stateRef.current?.citations
+                    )
+                  )
+              : undefined
+          }
+          {...rest}
+        >
           {children}
         </ScrollableTable>
       ),

@@ -6,30 +6,30 @@ import { mutate } from "swr";
 import { SWR_KEYS } from "@/lib/swr-keys";
 import { SettingsLayouts, toast } from "@opal/layouts";
 import { Content, InputHorizontal } from "@opal/layouts";
-import { Card, InputSwitch, MessageCard, Text } from "@opal/components";
-import { SvgOrganization, SvgSimpleLoader } from "@opal/icons";
+import { Card, InputSwitch, MessageCard } from "@opal/components";
+import { Disabled } from "@opal/core";
+import { usePlans, useTierAtLeast } from "@/lib/tiers/hooks";
 import { Section } from "@/layouts/general-layouts";
 import { ADMIN_ROUTES } from "@/lib/admin-routes";
 import { useSettings } from "@/lib/settings/hooks";
 import { updateAdminSettings } from "@/lib/settings/svc";
-import { useTierAtLeast } from "@/hooks/useTierAtLeast";
-import { LLM_GATEWAY_MIN_TIER } from "@/lib/tiers";
+import { Tier } from "@/lib/tiers/types";
 
 const route = ADMIN_ROUTES.LLM_GATEWAY;
 
 export default function LLMGatewayPage() {
   const t = useTranslations("admin.llmGateway");
+  const plans = usePlans();
   const router = useRouter();
   const settings = useSettings();
-  const tierAllowed: boolean = useTierAtLeast(LLM_GATEWAY_MIN_TIER);
-  const enabled: boolean = settings.llm_gateway_enabled ?? true;
+  const businessTier = useTierAtLeast(Tier.BUSINESS);
+  const enabled = settings.llm_gateway_enabled ?? true;
 
   async function save(checked: boolean) {
     try {
       await updateAdminSettings({ llm_gateway_enabled: checked });
       router.refresh();
       await mutate(SWR_KEYS.settings);
-      toast.success(t("toasts.settingsUpdated"));
     } catch {
       toast.error(t("toasts.settingsUpdateFailed"));
     }
@@ -44,56 +44,39 @@ export default function LLMGatewayPage() {
         divider
       />
       <SettingsLayouts.Body>
-        {/* useSettings returns defaults while loading and on error, so the stored value is unknown. */}
-        {settings.error ? (
-          <Text font="main-ui-body" color="text-03">
-            {t("settingsLoadError.description")}
-          </Text>
-        ) : settings.isLoading ? (
-          <div className="flex justify-center py-12">
-            <SvgSimpleLoader className="h-6 w-6" />
-          </div>
-        ) : (
-          <Section gap={3} alignItems="stretch">
-            <Content
-              title={t("access.title")}
-              description={t("access.description")}
-              sizePreset="main-content"
-              variant="section"
-            />
-            <Card border="solid" rounding={4}>
+        <Section gap={3} alignItems="stretch">
+          <Content
+            title={t("access.title")}
+            description={t("access.description")}
+            sizePreset="main-content"
+            variant="section"
+          />
+          <Card border="solid" rounding={4}>
+            <Disabled
+              disabled={!businessTier}
+              allowClick={businessTier}
+              tooltip={!businessTier ? t("tierTooltip") : undefined}
+            >
               <InputHorizontal
                 title={t("access.toggle.title")}
-                tag={
-                  !tierAllowed
-                    ? {
-                        title: t("businessPlanTag.label"),
-                        color: "amber",
-                        icon: SvgOrganization,
-                      }
-                    : undefined
-                }
-                description={
-                  tierAllowed
-                    ? t("access.toggle.description")
-                    : t("tierTooltip")
-                }
-                disabled={!tierAllowed}
+                tag={!businessTier ? plans[Tier.BUSINESS].tag : undefined}
+                description={t("access.toggle.description")}
+                disabled={!businessTier}
                 withLabel
               >
                 <InputSwitch
                   id="llm_gateway_enabled"
-                  checked={tierAllowed ? enabled : false}
-                  onCheckedChange={(checked: boolean) => {
+                  checked={businessTier ? enabled : false}
+                  onCheckedChange={(checked) => {
                     void save(checked);
                   }}
-                  disabled={!tierAllowed}
+                  disabled={!businessTier}
                 />
               </InputHorizontal>
-            </Card>
-            <MessageCard variant="info" title={t("scopeNote.title")} />
-          </Section>
-        )}
+            </Disabled>
+          </Card>
+          <MessageCard variant="info" title={t("scopeNote.title")} />
+        </Section>
       </SettingsLayouts.Body>
     </SettingsLayouts.Root>
   );

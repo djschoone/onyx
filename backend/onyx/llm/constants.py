@@ -14,6 +14,8 @@ class LlmProviderNames(str, Enum):
     """
 
     OPENAI = "openai"
+    TYPESAFE = "typesafe"
+    ZOOM_AI = "zoom_ai"
     ANTHROPIC = "anthropic"
     GOOGLE = "google"
     BEDROCK = "bedrock"
@@ -40,7 +42,14 @@ class LlmProviderNames(str, Enum):
         return self.value
 
 
+# Models per provider in the user-facing listing and per page of
+# /llm/provider/{id}/models. Bounds the response for providers that sync
+# tens of thousands of models.
+LLM_PROVIDER_MODEL_PAGE_SIZE = 50
+
 WELL_KNOWN_PROVIDER_NAMES = [
+    LlmProviderNames.TYPESAFE,
+    LlmProviderNames.ZOOM_AI,
     LlmProviderNames.OPENAI,
     LlmProviderNames.ANTHROPIC,
     LlmProviderNames.VERTEX_AI,
@@ -60,6 +69,8 @@ WELL_KNOWN_PROVIDER_NAMES = [
 
 # Proper capitalization for known providers and vendors
 PROVIDER_DISPLAY_NAMES: dict[str, str] = {
+    LlmProviderNames.TYPESAFE: "TypeSafe AI",
+    LlmProviderNames.ZOOM_AI: "Zoom AI Services",
     LlmProviderNames.OPENAI: "OpenAI",
     LlmProviderNames.ANTHROPIC: "Anthropic",
     LlmProviderNames.GOOGLE: "Google",

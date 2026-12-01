@@ -8,6 +8,7 @@ import sentry_sdk
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy.orm import Session
 
+from onyx.access.utils import build_ext_group_names_for_storage
 from onyx.configs.app_configs import (
     ENABLE_CONTEXTUAL_RAG,
     MAX_CHUNKS_PER_DOC_BATCH,
@@ -21,6 +22,9 @@ from onyx.configs.llm_configs import get_image_extraction_and_analysis_enabled
 from onyx.connectors.cross_connector_utils.miscellaneous_utils import (
     get_experts_stores_representations,
 )
+from onyx.connectors.cross_connector_utils.tabular_section_utils import (
+    CONTENT_SKIPPED_PLACEHOLDER,
+)
 from onyx.connectors.models import (
     ConnectorFailure,
     ConnectorStopSignal,
@@ -31,6 +35,7 @@ from onyx.connectors.models import (
     IndexingDocument,
     Section,
     SectionType,
+    TabularSection,
     TextSection,
 )
 from onyx.db.connector_credential_pair import get_connector_credential_pair
@@ -50,11 +55,14 @@ from onyx.db.index_attempt_metrics import (
 )
 from onyx.db.models import Document as DBDocument
 from onyx.db.models import IndexModelStatus
-from onyx.db.search_settings import get_active_search_settings
+from onyx.db.search_settings import (
+    get_search_settings_by_id,
+    lock_search_settings_for_share,
+)
 from onyx.db.tag import upsert_document_tags
 from onyx.document_index.document_index_utils import get_multipass_config
 from onyx.document_index.document_metadata import DocumentMetadata
-from onyx.document_index.interfaces_new import (
+from onyx.document_index.interfaces import (
     DocumentIndex,
     DocumentInsertionRecord,
     IndexingMetadata,
@@ -114,6 +122,7 @@ from onyx.tracing.flows import LLMFlow
 from onyx.tracing.framework.create import ensure_trace
 from onyx.tracing.framework.traces import TraceContentMode
 from onyx.utils.batching import batch_generator
+from onyx.utils.fleet_telemetry import emit_stage_counter
 from onyx.utils.logger import setup_logger
 from onyx.utils.postgres_sanitization import sanitize_documents_for_postgres
 from onyx.utils.threadpool_concurrency import run_functions_tuples_in_parallel
@@ -179,7 +188,7 @@ class IndexingPipelineResult(BaseModel):
     # NOTE: need total_docs, since the pipeline can skip some docs
     # (e.g. not even insert them into Postgres)
     total_docs: int
-    # number of chunks that were inserted into Vespa
+    # number of chunks that were inserted into the document index
     total_chunks: int
 
     failures: list[ConnectorFailure]
@@ -212,6 +221,14 @@ def _upsert_documents_in_db(
     index_attempt_metadata: IndexAttemptMetadata,
     db_session: Session,
 ) -> None:
+    cc_pair = get_connector_credential_pair(
+        db_session,
+        index_attempt_metadata.connector_id,
+        index_attempt_metadata.credential_id,
+    )
+    # Only perm-synced pairs may write source ACLs.
+    keep_external_access = cc_pair is not None and cc_pair.access_type.is_perm_synced()
+
     # Metadata here refers to basic document info, not metadata about the actual content
     document_metadata_list: list[DocumentMetadata] = []
     for doc in documents:
@@ -227,7 +244,7 @@ def _upsert_documents_in_db(
             primary_owners=get_experts_stores_representations(doc.primary_owners),
             secondary_owners=get_experts_stores_representations(doc.secondary_owners),
             from_ingestion_api=doc.from_ingestion_api,
-            external_access=doc.external_access,
+            external_access=doc.external_access if keep_external_access else None,
             doc_metadata=doc.doc_metadata,
             # parent_hierarchy_node_id is resolved in docfetching using Redis cache
             parent_hierarchy_node_id=doc.parent_hierarchy_node_id,
@@ -352,6 +369,8 @@ def embed_and_stream(
                 ...
     """
     with ChunkBatchStore() as store:
+        wait_totals = embedder.embedding_model.wait_totals
+        rate_limit_wait_start, provider_throttle_wait_start = wait_totals.snapshot()
         embed_start = time.monotonic()
         result = _embed_chunks_to_store(
             chunks=chunks,
@@ -361,9 +380,35 @@ def embed_and_stream(
             store=store,
         )
         embed_duration_ms = max(0, int((time.monotonic() - embed_start) * 1000))
+        emit_stage_counter(
+            attempt_id,
+            "embed",
+            {
+                "embed_chunks": len(result.successful_chunk_ids),
+                "embed_errors": len(result.connector_failures),
+            },
+            duration_ms=embed_duration_ms,
+            tenant_id=tenant_id,
+        )
         safe_record_single_event_if_set(
             IndexAttemptStage.EMBEDDING, attempt_id, embed_duration_ms
         )
+        rate_limit_wait_end, provider_throttle_wait_end = wait_totals.snapshot()
+        # Wait stages are recorded only for batches that waited.
+        for stage, waited_seconds in (
+            (
+                IndexAttemptStage.EMBEDDING_RATE_LIMIT_WAIT,
+                rate_limit_wait_end - rate_limit_wait_start,
+            ),
+            (
+                IndexAttemptStage.EMBEDDING_PROVIDER_THROTTLE_WAIT,
+                provider_throttle_wait_end - provider_throttle_wait_start,
+            ),
+        ):
+            if waited_seconds > 0:
+                safe_record_single_event_if_set(
+                    stage, attempt_id, int(waited_seconds * 1000)
+                )
         yield result, store
 
 
@@ -416,7 +461,9 @@ def get_docs_to_update(
             and (
                 doc.external_access.external_user_emails
                 != set(db_doc.external_user_emails or [])
-                or doc.external_access.external_user_group_ids
+                or build_ext_group_names_for_storage(
+                    doc.external_access.external_user_group_ids, doc.source
+                )
                 != set(db_doc.external_user_group_ids or [])
                 or doc.external_access.is_public != db_doc.is_public
             )
@@ -456,7 +503,7 @@ def index_doc_batch_with_handler(
     *,
     chunker: Chunker,
     embedder: IndexingEmbedder,
-    document_indices: list[DocumentIndex],
+    document_index: DocumentIndex,
     document_batch: list[Document],
     request_id: str | None,
     tenant_id: str,
@@ -470,6 +517,9 @@ def index_doc_batch_with_handler(
     llm: LLM | None = None,
     force_update: bool = False,
     skip_document_row_writes: bool = False,
+    skip_spreadsheet_content: bool = False,
+    written_search_settings_id: int,
+    stamp_content_hash: bool = True,
 ) -> IndexingPipelineResult:
     # Documents whose prepare() committed before the batch raised. Their change
     # gates would now see nothing to do, so a retry of them forces the update.
@@ -484,7 +534,7 @@ def index_doc_batch_with_handler(
             return index_doc_batch(
                 chunker=chunker,
                 embedder=embedder,
-                document_indices=document_indices,
+                document_index=document_index,
                 document_batch=documents,
                 request_id=request_id,
                 tenant_id=tenant_id,
@@ -499,6 +549,9 @@ def index_doc_batch_with_handler(
                 force_update=force_update,
                 skip_document_row_writes=skip_document_row_writes,
                 on_prepared=prepared.update,
+                skip_spreadsheet_content=skip_spreadsheet_content,
+                written_search_settings_id=written_search_settings_id,
+                stamp_content_hash=stamp_content_hash,
             )
         except ConnectorStopSignal as e:
             logger.warning(
@@ -723,6 +776,34 @@ def index_doc_batch_prepare(
         id_to_boost_map=id_to_boost_map,
         doc_id_to_content_hash=doc_id_to_content_hash,
     )
+
+
+def skip_tabular_content(documents: list[Document]) -> list[Document]:
+    """Replace each document's tabular sections with one placeholder text
+    section, so a spreadsheet indexes as its title plus the placeholder. Other
+    sections stay. Connectors already skip tabular content at extraction; this
+    catches sections that still reach docprocessing (batches staged before
+    SKIP_SPREADSHEET_CONTENT was set, or a connector that builds them itself).
+    The result matches extraction, so both give the same content hash."""
+    result: list[Document] = []
+    for document in documents:
+        if not any(isinstance(s, TabularSection) for s in document.sections):
+            result.append(document)
+            continue
+
+        sections: list[TextSection | ImageSection | TabularSection] = []
+        placeholder_added: bool = False
+        for section in document.sections:
+            if not isinstance(section, TabularSection):
+                sections.append(section)
+            elif not placeholder_added:
+                sections.append(
+                    TextSection(text=CONTENT_SKIPPED_PLACEHOLDER, link=section.link)
+                )
+                placeholder_added = True
+        logger.info("Skipped tabular content of document %s", document.id)
+        result.append(document.model_copy(update={"sections": sections}))
+    return result
 
 
 def filter_documents(
@@ -1420,13 +1501,22 @@ def _maybe_push_documents(
                 )
 
 
+def _written_settings_are_present(
+    db_session: Session, written_search_settings_id: int
+) -> bool:
+    """Whether the settings a batch wrote into are PRESENT, read under a share lock
+    held until the batch commits, so a swap cannot flip them in between."""
+    written = lock_search_settings_for_share(db_session, written_search_settings_id)
+    return written is not None and written.status == IndexModelStatus.PRESENT
+
+
 @log_function_time(debug_only=True)
 def index_doc_batch(
     *,
     document_batch: list[Document],
     chunker: Chunker,
     embedder: IndexingEmbedder,
-    document_indices: list[DocumentIndex],
+    document_index: DocumentIndex,
     request_id: str | None,
     tenant_id: str,
     adapter: IndexingBatchAdapter,
@@ -1443,6 +1533,9 @@ def index_doc_batch(
     filter_fnc: Callable[
         [list[Document]], tuple[list[Document], list[ConnectorFailure]]
     ] = filter_documents,
+    skip_spreadsheet_content: bool = False,
+    written_search_settings_id: int,
+    stamp_content_hash: bool = True,
 ) -> IndexingPipelineResult:
     """End-to-end indexing for a pre-batched set of documents."""
     """Takes different pieces of the indexing pipeline and applies it to a batch of documents
@@ -1475,6 +1568,8 @@ def index_doc_batch(
         _attempt_metadata.attempt_id if _attempt_metadata is not None else None
     )
 
+    if skip_spreadsheet_content:
+        document_batch = skip_tabular_content(document_batch)
     filtered_documents, filter_failures = filter_fnc(document_batch)
     filtered_documents = _apply_document_ingestion_hook(filtered_documents)
     with time_stage_if_set(IndexAttemptStage.DOC_DB_PREPARE, attempt_id):
@@ -1544,7 +1639,8 @@ def index_doc_batch(
 
     # contextual RAG
     if enable_contextual_rag and llm_enrichment_allowed:
-        assert llm is not None, "must provide an LLM for contextual RAG"
+        if llm is None:
+            raise ValueError("Contextual RAG requires a language model client")
         llm_tokenizer = get_tokenizer(
             model_name=llm.config.model_name,
             provider_type=llm.config.model_provider,
@@ -1585,7 +1681,8 @@ def index_doc_batch(
         )
 
         # Filter to only successfully embedded chunks so
-        # doc_id_to_new_chunk_cnt reflects what's actually written to Vespa.
+        # doc_id_to_new_chunk_cnt reflects what's actually written to the
+        # document index.
         embedded_chunks = [
             c for c in chunks if c.source_document.id not in embedding_failed_doc_ids
         ]
@@ -1614,51 +1711,28 @@ def index_doc_batch(
                 doc_id_to_chunk_cnt_diff=doc_id_to_chunk_cnt_diff,
             )
 
-            primary_doc_idx_insertion_records: list[DocumentInsertionRecord] | None = (
-                None
+            def _enriched_stream() -> Iterator[DocMetadataAwareIndexChunk]:
+                for chunk in chunk_store.stream():
+                    yield enricher.enrich_chunk(chunk, 1.0)
+
+            vector_db_write_start = time.monotonic()
+            insertion_records, write_failures = write_chunks_to_vector_db_with_backoff(
+                document_index=document_index,
+                make_chunks=_enriched_stream,
+                indexing_metadata=indexing_metadata,
+                tenant_id=tenant_id,
             )
-            primary_doc_idx_vector_db_write_failures: list[ConnectorFailure] | None = (
-                None
+            vector_db_write_ms = max(
+                0, int((time.monotonic() - vector_db_write_start) * 1000)
             )
 
-            # Sum vector-db write time across all configured indices and
-            # record once per batch. Most deployments have a single index
-            # (primary), but during a switchover both primary and secondary
-            # are written; we want a single combined number per batch rather
-            # than one event per index (avoids inflating event_count).
-            vector_db_write_ms = 0
-            for document_index in document_indices:
-
-                def _enriched_stream() -> Iterator[DocMetadataAwareIndexChunk]:
-                    for chunk in chunk_store.stream():
-                        yield enricher.enrich_chunk(chunk, 1.0)
-
-                vector_db_write_start = time.monotonic()
-                insertion_records, write_failures = (
-                    write_chunks_to_vector_db_with_backoff(
-                        document_index=document_index,
-                        make_chunks=_enriched_stream,
-                        indexing_metadata=indexing_metadata,
-                        tenant_id=tenant_id,
-                    )
-                )
-                vector_db_write_ms += max(
-                    0, int((time.monotonic() - vector_db_write_start) * 1000)
-                )
-
-                _verify_indexing_completeness(
-                    insertion_records=insertion_records,
-                    write_failures=write_failures,
-                    embedding_failed_doc_ids=embedding_failed_doc_ids,
-                    updatable_ids=updatable_ids,
-                    document_index_name=document_index.__class__.__name__,
-                )
-                # We treat the first document index we got as the primary one used
-                # for reporting the state of indexing.
-                if primary_doc_idx_insertion_records is None:
-                    primary_doc_idx_insertion_records = insertion_records
-                if primary_doc_idx_vector_db_write_failures is None:
-                    primary_doc_idx_vector_db_write_failures = write_failures
+            _verify_indexing_completeness(
+                insertion_records=insertion_records,
+                write_failures=write_failures,
+                embedding_failed_doc_ids=embedding_failed_doc_ids,
+                updatable_ids=updatable_ids,
+                document_index_name=document_index.__class__.__name__,
+            )
 
             safe_record_single_event_if_set(
                 IndexAttemptStage.VECTOR_DB_WRITE, attempt_id, vector_db_write_ms
@@ -1677,21 +1751,23 @@ def index_doc_batch(
                     db_session=db_session,
                     index_to_secondary=index_to_secondary,
                     failed_document_ids=embedding_failed_doc_ids
-                    | _get_failed_doc_ids(
-                        primary_doc_idx_vector_db_write_failures or []
-                    ),
+                    | _get_failed_doc_ids(write_failures),
                 )
 
             # Persist content hash only for documents confirmed written to the
             # vector DB. Doing this here (after the write) prevents a failed
             # index from storing a hash that would permanently skip the document
             # on the next sync. Hashes were pre-computed in get_docs_to_update.
-            # Skipped for FUTURE writes: stamping the PRESENT-only hash would make
-            # the PRESENT poll skip the doc (cross-index suppression).
-            if primary_doc_idx_insertion_records is not None and not index_to_secondary:
-                successfully_indexed_ids = {
-                    r.document_id for r in primary_doc_idx_insertion_records
-                }
+            # The hash describes what the PRESENT index holds, so it is stamped
+            # only when the settings this batch wrote into are still PRESENT at
+            # commit. The share lock makes a swap wait for this batch; a batch
+            # that lands after the swap wrote into a retired index and must not
+            # make the next poll skip the document. A FUTURE write therefore
+            # never stamps, unless the swap promoted its index meanwhile.
+            successfully_indexed_ids = {r.document_id for r in insertion_records}
+            if stamp_content_hash and _written_settings_are_present(
+                db_session, written_search_settings_id
+            ):
                 update_docs_content_hash__no_commit(
                     ids_to_new_hash={
                         doc_id: context.doc_id_to_content_hash[doc_id]
@@ -1701,26 +1777,21 @@ def index_doc_batch(
                     db_session=db_session,
                 )
 
-    assert primary_doc_idx_insertion_records is not None
-    assert primary_doc_idx_vector_db_write_failures is not None
-
     try:
         _maybe_push_documents(
             adapter=adapter,
             filtered_documents=filtered_documents,
-            insertion_records=primary_doc_idx_insertion_records,
+            insertion_records=insertion_records,
             from_beginning=from_beginning,
         )
     except Exception as e:
         raise DocumentPushFailure(str(e)) from e
 
     return IndexingPipelineResult(
-        new_docs=sum(
-            1 for r in primary_doc_idx_insertion_records if not r.already_existed
-        ),
+        new_docs=sum(1 for r in insertion_records if not r.already_existed),
         total_docs=len(filtered_documents),
         total_chunks=len(embedding_result.successful_chunk_ids),
-        failures=primary_doc_idx_vector_db_write_failures
+        failures=write_failures
         + embedding_result.connector_failures
         + enrichment_partition.failures
         + filter_failures,
@@ -1732,7 +1803,7 @@ def run_indexing_pipeline(
     document_batch: list[Document],
     request_id: str | None,
     embedder: IndexingEmbedder,
-    document_indices: list[DocumentIndex],
+    document_index: DocumentIndex,
     db_session: Session | None = None,
     tenant_id: str,
     adapter: IndexingBatchAdapter,
@@ -1742,29 +1813,44 @@ def run_indexing_pipeline(
     from_beginning: bool = False,
     force_update: bool = False,
     skip_document_row_writes: bool = False,
+    skip_spreadsheet_content: bool = False,
+    written_search_settings_id: int,
+    stamp_content_hash: bool = True,
 ) -> IndexingPipelineResult:
     """Builds a pipeline which takes in a list (batch) of docs and indexes them.
 
-    index_to_secondary disables the content-hash gate + stamp for FUTURE writes so
-    they don't cross-suppress the PRESENT index's shared hash.
+    index_to_secondary disables the content-hash gate for FUTURE writes so the
+    PRESENT index's hash does not suppress them.
+
+    written_search_settings_id is the id of the search settings whose index
+    `document_index` writes into, as the caller resolved it when the batch
+    started (never a fresh lookup: a batch can straddle a swap). Chunking and
+    enrichment use that row's configuration, and the content hash is stamped
+    only if those settings are still PRESENT when the batch commits; stamp_content_hash=False skips the stamp outright (a targeted
+    re-index whose FUTURE twin may fail must leave the row's hash alone).
 
     force_update bypasses both change gates. Needed when the document is
     unchanged at the source but must be re-chunked anyway (see
     run_tabular_rechunk): a tabular document's content_hash never moves,
     because content_hash() ignores TabularSections.
+
+    skip_spreadsheet_content indexes each tabular file as its title plus a
+    placeholder (see skip_tabular_content). Only connector indexing sets it:
+    user files and the ingestion API need the content they were given.
     """
+    # Chunking and enrichment follow the settings whose index is written, not
+    # whichever row is PRESENT or FUTURE at this moment.
     if db_session is not None:
-        all_search_settings = get_active_search_settings(db_session)
+        search_settings = get_search_settings_by_id(
+            db_session, written_search_settings_id
+        )
     else:
         with get_session_with_current_tenant() as _sess:
-            all_search_settings = get_active_search_settings(_sess)
-    if (
-        all_search_settings.secondary
-        and all_search_settings.secondary.status == IndexModelStatus.FUTURE
-    ):
-        search_settings = all_search_settings.secondary
-    else:
-        search_settings = all_search_settings.primary
+            search_settings = get_search_settings_by_id(
+                _sess, written_search_settings_id
+            )
+    if search_settings is None:
+        raise RuntimeError(f"Search settings {written_search_settings_id} not found")
 
     multipass_config = get_multipass_config(search_settings)
 
@@ -1805,7 +1891,7 @@ def run_indexing_pipeline(
         return index_doc_batch_with_handler(
             chunker=chunker,
             embedder=embedder,
-            document_indices=document_indices,
+            document_index=document_index,
             document_batch=document_batch,
             request_id=request_id,
             tenant_id=tenant_id,
@@ -1819,4 +1905,7 @@ def run_indexing_pipeline(
             from_beginning=from_beginning,
             force_update=force_update,
             skip_document_row_writes=skip_document_row_writes,
+            skip_spreadsheet_content=skip_spreadsheet_content,
+            written_search_settings_id=written_search_settings_id,
+            stamp_content_hash=stamp_content_hash,
         )

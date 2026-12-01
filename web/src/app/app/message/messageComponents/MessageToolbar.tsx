@@ -21,7 +21,7 @@ import MessageSwitcher from "@/app/app/message/MessageSwitcher";
 import { useIncognitoOptional } from "@/providers/IncognitoProvider";
 import SourceTag from "@/refresh-components/buttons/source-tag/SourceTag";
 import { citationsToSourceInfoArray } from "@/refresh-components/buttons/source-tag/sourceTagUtils";
-import { CopyButton, OpenButton, SelectButton } from "@opal/components";
+import { CopyButton, SelectButton } from "@opal/components";
 import ModelSelector from "@/sections/model-selector/ModelSelector";
 import { SvgRefreshCw, SvgThumbsDown, SvgThumbsUp } from "@opal/icons";
 import { LlmManager } from "@/lib/hooks";
@@ -331,7 +331,8 @@ export default function MessageToolbar({
             {/* Read-only model label for the shared view: no llmManager to
                 power the interactive selector, so surface which model answered. */}
             {!llmManager && currentModelName && (
-              <OpenButton
+              <SelectButton
+                chevron
                 disabled
                 icon={getModelIcon(
                   currentModelProvider ?? "",
@@ -339,7 +340,7 @@ export default function MessageToolbar({
                 )}
               >
                 {currentModelName}
-              </OpenButton>
+              </SelectButton>
             )}
 
             {onRegenerate &&
@@ -349,6 +350,7 @@ export default function MessageToolbar({
                 <div data-testid="AgentMessage/regenerate">
                   <ModelSelector
                     providerOptions={llmManager.llmProviders}
+                    modelPaging={llmManager.modelPaging}
                     value={
                       // The response's model may live under a different
                       // provider than the global selection, so resolve it
@@ -381,13 +383,14 @@ export default function MessageToolbar({
                         );
                       const displayName = mc?.effectiveDisplayName ?? rawName;
                       return (
-                        <OpenButton
+                        <SelectButton
+                          chevron
                           icon={SvgRefreshCw}
                           tooltip={t("toolbar.regenerateButton.tooltip")}
                           foldable={distinctModelsUsed <= 1}
                         >
                           {displayName}
-                        </OpenButton>
+                        </SelectButton>
                       );
                     }}
                     onChange={(opt) => {

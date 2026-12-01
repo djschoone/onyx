@@ -1,5 +1,6 @@
 "use client";
 
+import { IconLoader } from "@opal/loaders";
 import { useCallback, useMemo, useState } from "react";
 import { useTranslations } from "next-intl";
 import useSWR, { mutate, useSWRConfig } from "swr";
@@ -10,11 +11,11 @@ import {
   SettingsLayouts,
   toast,
 } from "@opal/layouts";
-import { SvgArrowUpRight, SvgRefreshCw, SvgSimpleLoader } from "@opal/icons";
+import { SvgArrowUpRight, SvgRefreshCw } from "@opal/icons";
 import SvgNoResult from "@opal/illustrations/no-result";
 import { Section } from "@/layouts/general-layouts";
 import { InputTextArea } from "@opal/components";
-import SimpleCollapsible from "@/refresh-components/SimpleCollapsible";
+import { Collapsible } from "@opal/components";
 import { ConfirmationModalLayout } from "@opal/layouts";
 import { errorHandlingFetcher } from "@/lib/fetcher";
 import { SWR_KEYS } from "@/lib/swr-keys";
@@ -53,7 +54,7 @@ function BaseInstructionsPreview() {
   if (!data) {
     return (
       <div className="flex justify-center py-4">
-        <SvgSimpleLoader className="h-5 w-5" />
+        <IconLoader className="h-5 w-5" />
       </div>
     );
   }
@@ -154,7 +155,6 @@ export default function CraftPreferencesPage() {
     try {
       await setDefaultCraftModel(selection.providerId, selection.modelName);
       await refreshLlmProviderCaches(mutateScoped);
-      toast.success(t("defaultModel.saveSuccess.message"));
     } catch (err) {
       toast.error(
         err instanceof Error ? err.message : t("defaultModel.saveError.message")
@@ -169,7 +169,6 @@ export default function CraftPreferencesPage() {
     try {
       await deleteDefaultCraftModel();
       await refreshLlmProviderCaches(mutateScoped);
-      toast.success(t("defaultModel.resetSuccess.message"));
     } catch (err) {
       toast.error(
         err instanceof Error
@@ -213,26 +212,7 @@ export default function CraftPreferencesPage() {
 
   // useSettings returns a default object while loading (and on error), which
   // lacks onyx_craft_available — don't misreport Craft as unavailable.
-  if (settings.isLoading || settings.error) {
-    return (
-      <SettingsLayouts.Root>
-        {header}
-        <SettingsLayouts.Body>
-          {settings.error ? (
-            <Text as="p" font="secondary-body" color="text-03">
-              {t("settingsLoadError.description")}
-            </Text>
-          ) : (
-            <div className="flex justify-center py-12">
-              <SvgSimpleLoader className="h-6 w-6" />
-            </div>
-          )}
-        </SettingsLayouts.Body>
-      </SettingsLayouts.Root>
-    );
-  }
-
-  if (!craftAvailable) {
+  if (!settings.isLoading && !settings.error && !craftAvailable) {
     return (
       <SettingsLayouts.Root>
         {header}
@@ -248,7 +228,10 @@ export default function CraftPreferencesPage() {
   }
 
   return (
-    <SettingsLayouts.Root>
+    <SettingsLayouts.Root
+      loading={settings.isLoading}
+      error={settings.error ? t("settingsLoadError.description") : false}
+    >
       {header}
       <SettingsLayouts.Body>
         <Card border="solid" rounding={4}>
@@ -291,7 +274,7 @@ export default function CraftPreferencesPage() {
           <Section alignItems="stretch" gap={1}>
             <InputVertical
               title={t("instructions.label")}
-              topRight={t("instructions.charCount.label", {
+              rightChildren={t("instructions.charCount.label", {
                 count: value.length,
                 max: MAX_INSTRUCTIONS_LENGTH,
               })}
@@ -327,15 +310,13 @@ export default function CraftPreferencesPage() {
           </Section>
         </Card>
 
-        <SimpleCollapsible defaultOpen={false}>
-          <SimpleCollapsible.Header
-            title={t("baseInstructions.title")}
-            description={t("baseInstructions.description")}
-          />
-          <SimpleCollapsible.Content>
-            <BaseInstructionsPreview />
-          </SimpleCollapsible.Content>
-        </SimpleCollapsible>
+        <Collapsible
+          defaultOpen={false}
+          title={t("baseInstructions.title")}
+          description={t("baseInstructions.description")}
+        >
+          <BaseInstructionsPreview />
+        </Collapsible>
       </SettingsLayouts.Body>
 
       {resetConfirmOpen && (

@@ -21,6 +21,7 @@ from onyx.background.indexing.run_tabular_rechunk import (
 from onyx.cache.factory import get_cache_backend
 from onyx.configs.app_configs import (
     DISABLE_VECTOR_DB,
+    SKIP_SPREADSHEET_CONTENT,
     TABULAR_RECHUNK_ENABLED,
 )
 from onyx.configs.constants import (
@@ -71,6 +72,9 @@ def _blocked_reason(db_session: Session) -> str | None:
     """Why an armed migration still must not run, or None when it may."""
     if DISABLE_VECTOR_DB:
         return "the vector DB is disabled"
+    if SKIP_SPREADSHEET_CONTENT:
+        # Tabular files index as a title plus a placeholder; nothing to chunk.
+        return "SKIP_SPREADSHEET_CONTENT is set"
 
     search_settings = get_active_search_settings(db_session)
     if search_settings.secondary is not None:

@@ -13,7 +13,6 @@ import time
 import traceback
 from collections.abc import Callable, Generator
 from concurrent.futures import ThreadPoolExecutor
-from contextvars import Token
 from enum import Enum
 from functools import partial
 from typing import Final, cast
@@ -23,11 +22,10 @@ from sqlalchemy.orm import Session
 
 from onyx.cache.factory import get_cache_backend
 from onyx.chat.chat_processing_checker import set_processing_status
-from onyx.chat.chat_state import AvailableFiles, ChatStateContainer, ChatTurnSetup
+from onyx.chat.chat_state import ChatStateContainer, ChatTurnSetup
 from onyx.chat.chat_utils import (
     build_file_context,
     convert_chat_history,
-    create_chat_history_chain,
     create_chat_session_from_request,
     get_custom_agent_prompt,
     is_last_assistant_message_clarification,
@@ -36,8 +34,8 @@ from onyx.chat.chat_utils import (
 from onyx.chat.compression import (
     calculate_total_history_tokens,
     compress_chat_history,
-    find_summary_for_branch,
     get_compression_params,
+    load_branch_summary,
 )
 from onyx.chat.emitter import Emitter
 from onyx.chat.incognito import (
@@ -53,6 +51,7 @@ from onyx.chat.llm_loop import EmptyLLMResponseError, run_llm_loop
 from onyx.chat.models import (
     AnswerStream,
     AnswerStreamPart,
+    AvailableFiles,
     ChatBasicResponse,
     ChatFullResponse,
     ChatLoadedFile,
@@ -67,10 +66,9 @@ from onyx.chat.models import (
 )
 from onyx.chat.prompt_utils import calculate_reserved_tokens
 from onyx.chat.save_chat import save_chat_turn
-from onyx.chat.stop_signal_checker import is_connected as check_stop_signal
-from onyx.chat.stop_signal_checker import reset_cancel_status
+from onyx.chat.stop_signal_checker import clear_stop, is_stop_requested
 from onyx.chat.stream_buffer import StreamBufferWriter
-from onyx.configs.app_configs import DEV_MODE, DISABLE_VECTOR_DB, INTEGRATION_TESTS_MODE
+from onyx.configs.app_configs import DEV_MODE, DISABLE_VECTOR_DB
 from onyx.configs.chat_configs import CHAT_HEARTBEAT_INTERVAL_S
 from onyx.configs.constants import (
     DEFAULT_PERSONA_ID,
@@ -80,6 +78,7 @@ from onyx.configs.constants import (
 )
 from onyx.context.search.models import BaseFilters, SearchDoc
 from onyx.db.chat import (
+    create_chat_history_chain,
     create_new_chat_message,
     get_chat_session_by_id,
     get_or_create_root_message,
@@ -92,12 +91,13 @@ from onyx.db.enums import HookPoint, record_mode_persists_content
 from onyx.db.memory import get_memories
 from onyx.db.models import ChatMessage, ChatSession, Persona, User, UserFile
 from onyx.db.projects import get_user_files_from_project
-from onyx.db.tools import get_tools
+from onyx.db.tools import capture_persona_tool_configuration, get_tools
+from onyx.db.user_file import capture_user_file_metadata
 from onyx.deep_research.dr_loop import run_deep_research_llm_loop
 from onyx.error_handling.error_codes import OnyxErrorCode
 from onyx.error_handling.exceptions import OnyxError, log_onyx_error
 from onyx.file_processing.extract_file_text import extract_file_text
-from onyx.file_store.models import ChatFileType, InMemoryChatFile
+from onyx.file_store.models import ChatFileType, InMemoryChatFile, UserFileMetadata
 from onyx.file_store.utils import (
     get_default_file_store,
     load_in_memory_chat_files,
@@ -108,20 +108,23 @@ from onyx.hooks.points.query_processing import (
     QueryProcessingPayload,
     QueryProcessingResponse,
 )
-from onyx.llm.factory import get_llm_for_persona, get_llm_token_counter
+from onyx.llm.exceptions import litellm_exception_to_safe_error
+from onyx.llm.factory import (
+    get_llm_for_persona,
+    get_llm_token_counter,
+    get_search_selection_llm,
+)
 from onyx.llm.interfaces import LLM, LLMUserIdentity
 from onyx.llm.models import LLMErrorInfo, ReasoningEffort
 from onyx.llm.override_models import LLMOverride
-from onyx.llm.request_context import reset_llm_mock_response, set_llm_mock_response
-from onyx.llm.utils import (
-    collect_credential_values,
-    litellm_exception_to_safe_error,
-    scrub_sensitive_values,
-)
 from onyx.natural_language_processing.utils import get_tokenizer
 from onyx.onyxbot.slack.models import SlackContext
 from onyx.prompts.prompt_utils import substitute_user_placeholders
-from onyx.server.query_and_chat.chat_utils import mime_type_to_chat_file_type
+from onyx.server.features.tool.tool_visibility import is_tool_available_for_persona
+from onyx.server.query_and_chat.chat_utils import (
+    is_code_interpreter_staged_mime_type,
+    mime_type_to_chat_file_type,
+)
 from onyx.server.query_and_chat.models import (
     AUTO_PLACE_AFTER_LATEST_MESSAGE,
     MessageResponseIDInfo,
@@ -149,6 +152,7 @@ from onyx.tools.tool_constructor import (
     SearchToolConfig,
     construct_tools,
 )
+from onyx.utils.fleet_query_telemetry import QueryObservation, telemetry_chat
 from onyx.utils.logger import setup_logger
 from onyx.utils.telemetry import mt_cloud_telemetry
 from onyx.utils.timing import log_function_time, log_generator_function_time
@@ -165,9 +169,7 @@ APPROX_CHARS_PER_TOKEN = 4
 
 def _collect_available_file_ids(
     chat_history: list[ChatMessage],
-    project_id: int | None,
-    user_id: UUID | None,
-    db_session: Session,
+    context_user_files: list[UserFile],
 ) -> AvailableFiles:
     """Collect all file IDs the FileReaderTool should be allowed to access.
 
@@ -186,14 +188,7 @@ def _collect_available_file_ids(
             except (ValueError, KeyError):
                 pass
 
-    if project_id:
-        user_files = get_user_files_from_project(
-            project_id=project_id,
-            user_id=user_id,
-            db_session=db_session,
-        )
-        for uf in user_files:
-            user_file_ids.add(uf.id)
+    user_file_ids.update(file.id for file in context_user_files)
 
     return AvailableFiles(
         user_file_ids=list(user_file_ids),
@@ -260,8 +255,8 @@ def _load_context_user_files_for_tools(
     user_files: list[UserFile],
     existing_filenames: set[str],
 ) -> list[ChatFile]:
-    """Stage tabular project/persona files for code-interpreter as lazy
-    ChatFile instances.
+    """Stage tabular and Office project/persona files for code-interpreter as
+    lazy ChatFile instances.
 
     Raw bytes are not read here; each ChatFile carries a loader closure that
     pulls from the file store only when PythonTool actually accesses
@@ -279,7 +274,7 @@ def _load_context_user_files_for_tools(
             continue
         seen_file_ids.add(user_file.file_id)
 
-        if not mime_type_to_chat_file_type(user_file.file_type).use_metadata_only():
+        if not is_code_interpreter_staged_mime_type(user_file.file_type):
             continue
 
         filename = _deduped_filename(
@@ -316,25 +311,25 @@ def resolve_context_user_files(
     user_id: UUID | None,
     db_session: Session,
 ) -> list[UserFile]:
-    """Apply the precedence rule to decide which user files to load.
-
-    A custom persona fully supersedes the project.  When a chat uses a
-    custom persona, the project is purely organisational — its files are
-    never loaded and never made searchable.
-
-    Custom persona → persona's own user_files (may be empty).
-    Default persona inside a project → project files.
-    Otherwise → empty list.
-    """
-    if persona.id != DEFAULT_PERSONA_ID:
-        return list(persona.user_files) if persona.user_files else []
+    """Combine project files with a custom persona's files, without duplicates."""
+    user_files: list[UserFile] = []
     if project_id:
-        return get_user_files_from_project(
-            project_id=project_id,
-            user_id=user_id,
-            db_session=db_session,
+        user_files.extend(
+            get_user_files_from_project(
+                project_id=project_id,
+                user_id=user_id,
+                db_session=db_session,
+            )
         )
-    return []
+    if persona.id != DEFAULT_PERSONA_ID and persona.user_files:
+        user_files.extend(persona.user_files)
+    seen_ids: set[UUID] = set()
+    selected_files: list[UserFile] = []
+    for user_file in user_files:
+        if user_file.id not in seen_ids:
+            seen_ids.add(user_file.id)
+            selected_files.append(user_file)
+    return selected_files
 
 
 def _empty_extracted_context_files() -> ExtractedContextFiles:
@@ -374,10 +369,9 @@ def _extract_text_from_in_memory_file(f: InMemoryChatFile) -> str | None:
 
 
 def extract_context_files(
-    user_files: list[UserFile],
+    user_files: list[UserFileMetadata],
     llm_max_context_window: int,
     reserved_token_count: int,
-    db_session: Session,
     # Because the tokenizer is a generic tokenizer, the token count may be incorrect.
     # to account for this, the maximum context that is allowed for this function is
     # 60% of the LLM's max context window. The other benefit is that for projects with
@@ -391,11 +385,9 @@ def extract_context_files(
     the all-or-nothing fit check and the actual content loading.
 
     Args:
-        project_id: The project ID to load files from
-        user_id: The user ID for authorization
+        user_files: Captured metadata for authorized files
         llm_max_context_window: Maximum tokens allowed in the LLM context window
         reserved_token_count: Number of tokens to reserve for other content
-        db_session: Database session
         max_llm_context_percentage: Maximum percentage of the LLM context window to use.
     Returns:
         ExtractedContextFiles containing:
@@ -444,10 +436,7 @@ def extract_context_files(
 
     # Files fit — load them into context
     user_file_map = {uf.file_id: uf for uf in user_files}
-    in_memory_files = load_in_memory_chat_files(
-        user_file_ids=[uf.id for uf in user_files],
-        db_session=db_session,
-    )
+    in_memory_files = load_in_memory_chat_files(user_files)
 
     file_texts: list[str] = []
     image_files: list[ChatLoadedFile] = []
@@ -511,8 +500,8 @@ def extract_context_files(
     )
 
 
-def _build_tool_metadata(user_file: UserFile) -> FileToolMetadata:
-    """Build lightweight FileToolMetadata from a UserFile record.
+def _build_tool_metadata(user_file: UserFileMetadata) -> FileToolMetadata:
+    """Build lightweight FileToolMetadata from captured file fields.
 
     Delegates to ``build_file_context`` so that the file ID exposed to the
     LLM is always consistent with what FileReaderTool expects.
@@ -524,12 +513,16 @@ def _build_tool_metadata(user_file: UserFile) -> FileToolMetadata:
         file_type=file_type,
         approx_char_count=(user_file.token_count or 0) * APPROX_CHARS_PER_TOKEN,
     ).tool_metadata
-    # `_load_context_user_files_for_tools` only loads metadata-only files into
-    # `chat_files_for_tools`, so those are the only context files PythonTool
-    # ever receives. The rest are listed for the LLM but never staged — only
-    # read_file can fetch them.
+    # `_load_context_user_files_for_tools` only loads code-interpreter staged
+    # types into `chat_files_for_tools`, so those are the only context files
+    # PythonTool ever receives. The rest are listed for the LLM but never
+    # staged — only read_file can fetch them.
     return metadata.model_copy(
-        update={"staged_for_tools": file_type.use_metadata_only()}
+        update={
+            "staged_for_tools": is_code_interpreter_staged_mime_type(
+                user_file.file_type
+            )
+        }
     )
 
 
@@ -538,26 +531,19 @@ def determine_search_params(
     project_id: int | None,
     extracted_context_files: ExtractedContextFiles,
 ) -> SearchParams:
-    """Decide which search filter IDs and search-tool usage apply for a chat turn.
+    """Search both file scopes when their combined contents exceed the prompt budget.
 
-    A custom persona fully supersedes the project — project files are never
-    searchable and the search tool config is entirely controlled by the
-    persona.  The project_id filter is only set for the default persona.
-
-    For the default persona inside a project:
-      - Files overflow  → ENABLED  (vector DB scopes to these files)
-      - Files fit       → DISABLED (content already in prompt)
-      - No files at all → DISABLED (nothing to search)
+    Custom personas keep their search-tool policy. Default personas in projects
+    enable search only when the project files need retrieval.
     """
     is_custom_persona = persona_id != DEFAULT_PERSONA_ID
 
     project_id_filter: int | None = None
     persona_id_filter: int | None = None
     if extracted_context_files.use_as_search_filter:
+        project_id_filter = project_id
         if is_custom_persona:
             persona_id_filter = persona_id
-        else:
-            project_id_filter = project_id
 
     search_usage = SearchToolUsage.AUTO
     if not is_custom_persona and project_id:
@@ -818,24 +804,30 @@ def build_chat_turn(
         )
         chat_history.append(user_message)
 
-    # Collect file IDs for the file reader tool *before* summary truncation so
-    # that files attached to older (summarized-away) messages are still accessible
-    # via the FileReaderTool.
-    available_files = _collect_available_file_ids(
-        chat_history=chat_history,
+    context_user_files = resolve_context_user_files(
+        persona=persona,
         project_id=chat_session.project_id,
         user_id=user_id,
         db_session=db_session,
     )
 
+    # Collect file IDs for the file reader tool *before* summary truncation so
+    # that files attached to older (summarized-away) messages are still accessible
+    # via the FileReaderTool.
+    available_files = _collect_available_file_ids(
+        chat_history=chat_history,
+        context_user_files=context_user_files,
+    )
+
     # Find applicable summary for the current branch
-    summary_message = find_summary_for_branch(db_session, chat_history)
+    branch_summary = load_branch_summary(db_session, chat_history)
+    summary_message = branch_summary.message if branch_summary else None
     # Collect file metadata from messages that will be dropped by summary truncation.
     # These become "pre-summarized" file metadata so the forgotten-file mechanism can
     # still tell the LLM about them.
     summarized_file_metadata: dict[str, FileToolMetadata] = {}
-    if summary_message and summary_message.last_summarized_message_id:
-        cutoff_id = summary_message.last_summarized_message_id
+    if branch_summary is not None:
+        cutoff_id = branch_summary.cutoff_id
         for msg in chat_history:
             if msg.id > cutoff_id or not msg.files:
                 continue
@@ -880,8 +872,11 @@ def build_chat_turn(
     # Reserve against the placeholder-substituted text — the same final form
     # run_llm_loop sends to the model — so long directory values can't
     # invalidate the reservation.
+    replacement_system_prompt: str = (
+        (persona.system_prompt or "") if persona.replace_base_system_prompt else ""
+    )
     max_reserved_system_prompt_tokens_str = substitute_user_placeholders(
-        (persona.system_prompt or "") + (custom_agent_prompt or ""),
+        replacement_system_prompt + (custom_agent_prompt or ""),
         user_memory_context.user_info.placeholder_values,
     )
     reserved_token_count = calculate_reserved_tokens(
@@ -892,24 +887,13 @@ def build_chat_turn(
         user_memory_context=prompt_memory_context,
     )
 
-    # Determine which user files to use. A custom persona fully supersedes the project —
-    # project files are never loaded or searchable when a custom persona is in play.
-    # Only the default persona inside a project uses the project's files.
-    context_user_files = resolve_context_user_files(
-        persona=persona,
-        project_id=chat_session.project_id,
-        user_id=user_id,
-        db_session=db_session,
-    )
-
     # Use the smallest context window across models for safety (harmless for N=1).
     llm_max_context_window = min(llm.config.max_input_tokens for llm in llms)
 
     extracted_context_files = extract_context_files(
-        user_files=context_user_files,
+        user_files=capture_user_file_metadata(context_user_files),
         llm_max_context_window=llm_max_context_window,
         reserved_token_count=reserved_token_count,
-        db_session=db_session,
     )
 
     search_params = determine_search_params(
@@ -917,13 +901,6 @@ def build_chat_turn(
         project_id=chat_session.project_id,
         extracted_context_files=extracted_context_files,
     )
-
-    # Also grant access to persona-attached user files for FileReaderTool
-    if persona.user_files:
-        existing = set(available_files.user_file_ids)
-        for uf in persona.user_files:
-            if uf.id not in existing:
-                available_files.user_file_ids.append(uf.id)
 
     all_tools = get_tools(db_session)
     tool_id_to_name_map = {tool.id: tool.name for tool in all_tools}
@@ -944,7 +921,11 @@ def build_chat_turn(
     # construct_tools skips disabled tools, and a forced id it did not build fails
     # the whole message. Callers name the forced tool from the persona's attached
     # tools, which stay attached when an admin disables one.
-    if forced_tool_id in {tool.id for tool in all_tools if not tool.enabled}:
+    if forced_tool_id in {
+        tool.id
+        for tool in all_tools
+        if not is_tool_available_for_persona(tool, persona.id)
+    }:
         forced_tool_id = None
 
     # TODO(nmgarza5): Once summarization is done, we don't need to load all files from the beginning.
@@ -988,7 +969,7 @@ def build_chat_turn(
             user_message_id=user_message.id,
             reserved_assistant_message_id=assistant_response.id,
         )
-    processing_run_id = user_message.id if is_multi else reserved_messages[0].id
+    processing_stream_id = user_message.id if is_multi else reserved_messages[0].id
 
     # Convert the chat history into a simple format that is free of any DB objects
     # and is easy to parse for the agent loop.
@@ -1058,20 +1039,26 @@ def build_chat_turn(
 
     # ── Stop signal and processing status ────────────────────────────────────
     cache = get_cache_backend()
-    reset_cancel_status(chat_session.id, cache)
+    clear_stop(chat_session.id, cache, stream_id=processing_stream_id)
+
+    # Capture after clearing stale stops and before the processing fence, so a
+    # failure here cannot leave the fence set.
+    tool_configuration = capture_persona_tool_configuration(persona)
 
     # Bind the id, not the row: this closure is stored on ChatTurnSetup and
     # would otherwise keep a detached ChatSession reachable for the whole turn.
     chat_session_id = chat_session.id
 
     def check_is_connected() -> bool:
-        return check_stop_signal(chat_session_id, cache)
+        return not is_stop_requested(
+            chat_session_id, cache, stream_id=processing_stream_id
+        )
 
     set_processing_status(
         chat_session_id=chat_session.id,
         cache=cache,
         value=True,
-        run_id=processing_run_id,
+        stream_id=processing_stream_id,
     )
 
     # Release any read transaction before the long-running LLM stream.
@@ -1089,6 +1076,7 @@ def build_chat_turn(
         chat_session_project_id=chat_session.project_id,
         incognito_record_mode=chat_session.incognito_record_mode,
         persona=persona,
+        tool_configuration=tool_configuration,
         user_message_id=user_message.id,
         user_identity=user_identity,
         llms=llms,
@@ -1096,7 +1084,7 @@ def build_chat_turn(
         simple_chat_history=simple_chat_history,
         extracted_context_files=extracted_context_files,
         reserved_messages=reserved_messages,
-        processing_run_id=processing_run_id,
+        processing_stream_id=processing_stream_id,
         reserved_token_count=reserved_token_count,
         reasoning_effort=chat_session.reasoning_effort_override or ReasoningEffort.AUTO,
         search_params=search_params,
@@ -1114,6 +1102,7 @@ def build_chat_turn(
         slack_context=slack_context,
         custom_tool_additional_headers=custom_tool_additional_headers,
         mcp_headers=mcp_headers,
+        litellm_additional_headers=litellm_additional_headers,
     )
 
 
@@ -1161,6 +1150,7 @@ def _run_models(
     user: User,
     external_state_container: ChatStateContainer | None = None,
     stream_buffer: StreamBufferWriter | None = None,
+    query_observation: QueryObservation | None = None,
 ) -> AnswerStream:
     """Stream packets from one or more LLM loops running in parallel worker threads.
 
@@ -1335,6 +1325,7 @@ def _run_models(
             model_idx=model_idx,
             merged_queue=merged_queue,
             drain_done=drain_done,
+            query_observation=query_observation,
         )
         sc = state_containers[model_idx]
         model_llm = setup.llms[model_idx]
@@ -1345,10 +1336,18 @@ def _run_models(
             # connection for the entire LLM loop (minutes), and cloud
             # infrastructure may drop idle connections.
             thread_tool_dict = construct_tools(
-                persona=setup.persona,
+                configuration=setup.tool_configuration,
                 emitter=model_emitter,
                 user=user,
                 llm=model_llm,
+                selection_llm_factory=partial(
+                    get_search_selection_llm,
+                    fallback=model_llm,
+                    additional_headers=setup.litellm_additional_headers,
+                    policy_fn=partial(
+                        incognito_llm_request_policy, setup.incognito_record_mode
+                    ),
+                ),
                 search_tool_config=SearchToolConfig(
                     user_selected_filters=setup.new_msg_req.internal_search_filters,
                     project_id_filter=setup.search_params.project_id_filter,
@@ -1483,6 +1482,8 @@ def _run_models(
 
     def _publish(item: Packet | StreamingError) -> None:
         """Fan one outbound item to the stream buffer and, while attached, the reader."""
+        if query_observation is not None:
+            query_observation.observe_packet(item)
         if stream_buffer is not None:
             try:
                 stream_buffer.append_line(get_json_line(item.model_dump()))
@@ -1508,7 +1509,7 @@ def _run_models(
                             chat_session_id=setup.chat_session_id,
                             cache=setup.cache,
                             value=True,
-                            run_id=setup.processing_run_id,
+                            stream_id=setup.processing_stream_id,
                         )
                     except Exception:
                         # Worst case the fence lapses early; never kill the
@@ -1559,11 +1560,8 @@ def _run_models(
                     stack_trace = "".join(
                         traceback.format_exception(type(item), item, item.__traceback__)
                     )
-                    secrets = collect_credential_values(
-                        model_llm.config.api_key, model_llm.config.custom_config
-                    )
-                    error_msg = scrub_sensitive_values(info.message, secrets)
-                    stack_trace = scrub_sensitive_values(stack_trace, secrets)
+                    error_msg = model_llm.redact_error(info.message)
+                    stack_trace = model_llm.redact_error(stack_trace)
                     _publish(
                         StreamingError(
                             error=error_msg,
@@ -1593,6 +1591,8 @@ def _run_models(
                 )
             )
         finally:
+            if query_observation is not None:
+                query_observation.finish()
             # Mark done before _run_post_steps clears the fence so resume
             # readers never see a fence-less, not-done buffer and drop the tail.
             if stream_buffer is not None:
@@ -1615,7 +1615,14 @@ def _run_models(
         args=(_drain_to_completion,),
         name="chat-stream-writer",
     )
-    writer_thread.start()
+    if query_observation is not None:
+        query_observation.writer_owned = True
+    try:
+        writer_thread.start()
+    except Exception:
+        if query_observation is not None:
+            query_observation.writer_owned = False
+        raise
 
     def _read_stream() -> AnswerStream:
         # ── Reader: tail the tee while the client is attached ────────────────
@@ -1659,6 +1666,7 @@ def _stream_chat_turn(
     additional_context: str | None = None,
     slack_context: SlackContext | None = None,
     external_state_container: ChatStateContainer | None = None,
+    query_observation: QueryObservation | None = None,
 ) -> AnswerStream:
     """Private implementation for single-model and multi-model chat turn streaming.
 
@@ -1691,12 +1699,6 @@ def _stream_chat_turn(
         Generator yielding ``Packet`` objects — answer tokens, tool output, citations —
         followed by a terminal ``Packet`` containing ``OverallStop``.
     """
-    if new_msg_req.mock_llm_response is not None and not INTEGRATION_TESTS_MODE:
-        raise ValueError(
-            "mock_llm_response can only be used when INTEGRATION_TESTS_MODE=true"
-        )
-
-    mock_response_token: Token[str | None] | None = None
     incognito_mode_flag_set = False
     setup: ChatTurnSetup | None = None
     pre_run_packets: list[AnswerStreamPart] = []
@@ -1757,9 +1759,6 @@ def _stream_chat_turn(
                 setup_db_session.rollback()
                 raise
 
-        if new_msg_req.mock_llm_response is not None:
-            mock_response_token = set_llm_mock_response(new_msg_req.mock_llm_response)
-
         assert setup is not None, (
             "build_chat_turn must complete before _run_models is called"
         )
@@ -1779,7 +1778,7 @@ def _stream_chat_turn(
         stream_buffer = StreamBufferWriter(
             cache=setup.cache,
             chat_session_id=setup.chat_session_id,
-            run_id=setup.processing_run_id,
+            stream_id=setup.processing_stream_id,
             delete_on_done=content_free,
             session_ended=(
                 (lambda: incognito_session_ended(setup.chat_session_id))
@@ -1796,6 +1795,7 @@ def _stream_chat_turn(
             user=user,
             external_state_container=external_state_container,
             stream_buffer=stream_buffer,
+            query_observation=query_observation,
         )
         run_started = True
         yield from run_stream
@@ -1849,10 +1849,7 @@ def _stream_chat_turn(
         llm = setup.llms[0] if setup else None
         if llm:
             error_info = litellm_exception_to_safe_error(e, llm)
-            stack_trace = scrub_sensitive_values(
-                stack_trace,
-                collect_credential_values(llm.config.api_key, llm.config.custom_config),
-            )
+            stack_trace = llm.redact_error(stack_trace)
             yield StreamingError(
                 error=error_info.message,
                 stack_trace=stack_trace if DEV_MODE else None,
@@ -1872,8 +1869,6 @@ def _stream_chat_turn(
             )
 
     finally:
-        if mock_response_token is not None:
-            reset_llm_mock_response(mock_response_token)
         if incognito_mode_flag_set:
             CURRENT_INCOGNITO_RECORD_MODE_CONTEXTVAR.set(None)
             CURRENT_CONTENT_FREE_SESSION_ID_CONTEXTVAR.set(None)
@@ -1891,6 +1886,7 @@ def _stream_chat_turn(
 
 
 @log_generator_function_time()
+@telemetry_chat
 def handle_stream_message_objects(
     new_msg_req: SendMessageRequest,
     user: User,
@@ -1900,12 +1896,14 @@ def handle_stream_message_objects(
     additional_context: str | None = None,
     slack_context: SlackContext | None = None,
     external_state_container: ChatStateContainer | None = None,
+    *,
+    query_observation: QueryObservation | None = None,
 ) -> AnswerStream:
     """Single-model streaming entrypoint. For multi-model comparison, use ``handle_multi_model_stream``.
 
-    Emits a ``latency`` telemetry record for the whole turn once the stream is
-    exhausted or closed. Callers must pass ``user`` as a keyword argument so the
-    record carries the user id.
+    Emits one fleet ``query`` record when server execution ends, including after
+    client disconnects. Callers pass ``new_msg_req`` as a keyword argument
+    so the record names the request channel.
     """
     yield from _stream_chat_turn(
         new_msg_req=new_msg_req,
@@ -1917,6 +1915,7 @@ def handle_stream_message_objects(
         additional_context=additional_context,
         slack_context=slack_context,
         external_state_container=external_state_container,
+        query_observation=query_observation,
     )
 
 
@@ -1935,6 +1934,7 @@ def _build_model_display_name(override: LLMOverride | None, llm: LLM) -> str:
 
 
 @log_generator_function_time()
+@telemetry_chat
 def handle_multi_model_stream(
     new_msg_req: SendMessageRequest,
     user: User,
@@ -1942,6 +1942,8 @@ def handle_multi_model_stream(
     litellm_additional_headers: dict[str, str] | None = None,
     custom_tool_additional_headers: dict[str, str] | None = None,
     mcp_headers: dict[str, str] | None = None,
+    *,
+    query_observation: QueryObservation | None = None,
 ) -> AnswerStream:
     """Thin wrapper for side-by-side multi-model comparison (2–3 models).
 
@@ -1979,6 +1981,7 @@ def handle_multi_model_stream(
         new_msg_req=new_msg_req,
         user=user,
         llm_overrides=llm_overrides,
+        query_observation=query_observation,
         litellm_additional_headers=litellm_additional_headers,
         custom_tool_additional_headers=custom_tool_additional_headers,
         mcp_headers=mcp_headers,
@@ -2080,13 +2083,14 @@ def llm_loop_completion_handle(
         # (if any) plus messages after its cutoff. The full chain only grows,
         # so counting it would keep the trigger on permanently once crossed
         # and inflate tokens_for_recent until compression stalls.
-        summary_message = find_summary_for_branch(db_session, updated_chat_history)
+        branch_summary = load_branch_summary(db_session, updated_chat_history)
         effective_history = updated_chat_history
         summary_tokens = 0
-        if summary_message and summary_message.last_summarized_message_id:
-            cutoff_id = summary_message.last_summarized_message_id
-            effective_history = [m for m in updated_chat_history if m.id > cutoff_id]
-            summary_tokens = summary_message.token_count or 0
+        if branch_summary is not None:
+            effective_history = [
+                m for m in updated_chat_history if m.id > branch_summary.cutoff_id
+            ]
+            summary_tokens = branch_summary.message.token_count or 0
         total_tokens = summary_tokens + calculate_total_history_tokens(
             effective_history
         )
