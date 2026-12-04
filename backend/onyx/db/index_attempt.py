@@ -42,9 +42,6 @@ from onyx.utils.logger import setup_logger
 
 logger = setup_logger()
 
-# Bounds stored failure text; a raw upstream error body can run to megabytes.
-MAX_INDEX_ATTEMPT_ERROR_MESSAGE_CHARS = 10_000
-
 
 def get_last_attempt_for_cc_pair(
     cc_pair_id: int,
@@ -1235,16 +1232,6 @@ def count_unique_active_cc_pairs_with_successful_index_attempts(
     return query.distinct().count()
 
 
-def _cap_failure_message(message: str) -> str:
-    if len(message) <= MAX_INDEX_ATTEMPT_ERROR_MESSAGE_CHARS:
-        return message
-    # Sized for the largest possible count, so the result never exceeds the cap.
-    keep = MAX_INDEX_ATTEMPT_ERROR_MESSAGE_CHARS - len(
-        f"... [{len(message)} chars truncated]"
-    )
-    return f"{message[:keep]}... [{len(message) - keep} chars truncated]"
-
-
 def create_index_attempt_error(
     index_attempt_id: int | None,
     connector_credential_pair_id: int,
@@ -1272,7 +1259,7 @@ def create_index_attempt_error(
             if failure.failed_entity and failure.failed_entity.missed_time_range
             else None
         ),
-        failure_message=_cap_failure_message(failure.failure_message),
+        failure_message=failure.failure_message,
         is_resolved=False,
         error_type=type(exc).__name__ if exc else None,
     )
@@ -1280,29 +1267,6 @@ def create_index_attempt_error(
     db_session.commit()
 
     return new_error.id
-
-
-def resolve_index_attempt_errors_for_documents(
-    db_session: Session,
-    cc_pair_id: int,
-    document_ids: Collection[str],
-) -> None:
-    """Mark the pair's open errors for ``document_ids`` resolved in one UPDATE,
-    without loading the pair's open errors into Python. Commits."""
-    if not document_ids:
-        return
-
-    db_session.execute(
-        update(IndexAttemptError)
-        .where(
-            IndexAttemptError.connector_credential_pair_id == cc_pair_id,
-            IndexAttemptError.document_id.in_(document_ids),
-            ~IndexAttemptError.is_resolved,
-        )
-        .values(is_resolved=True)
-        .execution_options(synchronize_session=False)
-    )
-    db_session.commit()
 
 
 def get_index_attempt_errors(

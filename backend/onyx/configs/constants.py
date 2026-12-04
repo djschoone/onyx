@@ -513,10 +513,6 @@ class OnyxCeleryQueues:
     # Kept off the primary "celery" queue so cleanup never starves check_for_indexing.
     CHAT_TTL_DELETION = "chat_ttl_deletion"
 
-    # Chat retention (TTL) hard-deletion queue, consumed by the light worker.
-    # Kept off the primary "celery" queue so cleanup never starves check_for_indexing.
-    CHAT_TTL_DELETION = "chat_ttl_deletion"
-
     # User file processing queue
     USER_FILE_PROCESSING = "user_file_processing"
     USER_FILE_PROJECT_SYNC = "user_file_project_sync"
@@ -774,8 +770,6 @@ class OnyxCeleryTask:
     SCHEDULED_TASKS_CLEANUP_STUCK = "scheduled_tasks_cleanup_stuck"
 
     BACKFILL_CC_PAIR_IDS_TASK = "backfill_cc_pair_ids_task"
-
-    TABULAR_RECHUNK_TASK = "tabular_rechunk_task"
 
     TABULAR_RECHUNK_TASK = "tabular_rechunk_task"
 
